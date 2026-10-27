@@ -81,6 +81,10 @@ def log_check(message: str, *args: Any) -> None:
     """Log an individual field check nested under its resource."""
     logger.info("%s  " + message, " " * _LOG_INDENT, *args)
 
+DISCOURSE_AUTH_PLUGIN = "pretix_discourse_auth"
+CHECKOUT_SSO_SETTING = "pretix_discourse_auth_require_checkout_sso"
+BOOTSTRAP_USERS_ENDPOINT = "discourse/bootstrap-users/"
+
 
 @dataclass(slots=True)
 class CityForumPlan:
@@ -830,6 +834,11 @@ def reconcile_template_item_meta_property() -> None:
     reconcile_pretix_mapping(f"{endpoint}/{property_id}", PASSBOOK_BACKFIELD_PROPERTY, desired, prop)
 
 
+def reconcile_template_checkout_sso() -> None:
+    """Require Forum SSO for every public checkout cloned from the template."""
+    reconcile_pretix_event_settings(TEMPLATE_SLUG, {CHECKOUT_SSO_SETTING: True})
+
+
 def reconcile_pretix_template(events: list[dict[str, Any]]) -> None:
     """Create or reconcile the private clone source and its settings/ticket configuration."""
     set_log_scope("Global")
@@ -838,11 +847,15 @@ def reconcile_pretix_template(events: list[dict[str, Any]]) -> None:
         raise ApiError(f"Pretix has multiple events named {TEMPLATE_SLUG!r}")
     # is_template is not part of Pretix's public event API. The API can clone
     # from any event by slug, so the stable slug identifies this private source.
-    desired_event = {"live": False, "is_public": False, "timezone": "UTC"}
+    desired_event: dict[str, Any] = {"live": False, "is_public": False, "timezone": "UTC"}
     if matches:
         event = matches[0]
-        if not all(field in event for field in desired_event):
+        if not all(field in event for field in (*desired_event, "plugins")):
             event = pretix_req("GET", f"events/{TEMPLATE_SLUG}")
+        plugins = event.get("plugins")
+        if not isinstance(plugins, list) or any(not isinstance(plugin, str) for plugin in plugins):
+            raise ApiError("Pretix template plugin list is missing or invalid")
+        desired_event["plugins"] = sorted({*plugins, DISCOURSE_AUTH_PLUGIN})
         reconcile_pretix_mapping(f"events/{TEMPLATE_SLUG}", TEMPLATE_SLUG, desired_event, event)
     else:
         log_detail("🟡 Creating new master template (%s)...", TEMPLATE_SLUG)
@@ -853,11 +866,14 @@ def reconcile_pretix_template(events: list[dict[str, Any]]) -> None:
                 "name": {"en": "TEMPLATE: Standard Meetup"},
                 "slug": TEMPLATE_SLUG,
                 **desired_event,
+                "plugins": [DISCOURSE_AUTH_PLUGIN],
                 "currency": "USD",
                 "date_from": "2026-12-31T18:00:00Z",
             },
         )
-        if any(event.get(field) != value for field, value in desired_event.items()):
+        if any(event.get(field) != value for field, value in desired_event.items()) or event.get("plugins") != [
+            DISCOURSE_AUTH_PLUGIN
+        ]:
             raise ApiError(f"Pretix template {TEMPLATE_SLUG!r} did not reconcile after creation")
         log_resource_status(TEMPLATE_SLUG, desired_event, None)
 
@@ -878,6 +894,7 @@ def reconcile_pretix_template(events: list[dict[str, Any]]) -> None:
         ("name_scheme",),
     )
     reconcile_template_item_meta_property()
+    reconcile_template_checkout_sso()
     reconcile_template_ticket()
 
 
@@ -1340,6 +1357,39 @@ def reconcile_pretix() -> None:
     set_log_scope("Global")
     log_detail("Reconciling Pretix template...")
     reconcile_pretix_template(all_events)
+
+    logger.info("Provisioning initial Pretix SSO accounts...")
+    accounts = pretix_req("POST", BOOTSTRAP_USERS_ENDPOINT).get("accounts")
+    if not isinstance(accounts, list) or not accounts or any(
+        not isinstance(account, dict)
+        or not isinstance(account.get("forum_username"), str)
+        or not isinstance(account.get("pretix_user_id"), int)
+        or isinstance(account.get("pretix_user_id"), bool)
+        or not isinstance(account.get("is_staff"), bool)
+        for account in accounts
+    ):
+        raise ApiError("Pretix bootstrap account response is missing a valid accounts list")
+    for account in accounts:
+        logger.info(
+            "Ensured Pretix SSO account for Forum user %s (Pretix user ID %d)",
+            account["forum_username"],
+            account["pretix_user_id"],
+        )
+        logger.info(
+            "Pretix site-admin access for %s (is_staff): %s",
+            account["forum_username"],
+            "enabled" if account["is_staff"] else "not enabled",
+        )
+    accounts_without_site_admin = [
+        account["forum_username"] for account in accounts if not account["is_staff"]
+    ]
+    if accounts_without_site_admin:
+        logger.warning(
+            "Enable Is site admin in Pretix Users for: %s",
+            ", ".join(accounts_without_site_admin),
+        )
+    else:
+        logger.info("All bootstrap accounts have Pretix site-admin access enabled.")
 
 
 def reconcile_forum() -> None:

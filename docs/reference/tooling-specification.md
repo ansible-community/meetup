@@ -6,12 +6,12 @@
 
 The Ansible Community events tooling supports community-owned Meetups using two external systems. Meetup Pro migration utilities are temporary and documented separately under [Meetup Pro migration guides](../community-team/meetup-pro/member-migration.md).
 
-- **Pretix** (self-hosted, open-source): Event ticketing, RSVP, QR code generation, check-in, and attendee management. Pretix stores no passwords and has no native user registration.
+- **Pretix** (self-hosted, open-source): Event ticketing, RSVP, QR code generation, check-in, and attendee management. Public attendee accounts are linked through Forum SSO and do not use Pretix passwords.
 - **Discourse** (`forum.ansible.com`): Identity provider (SSO), community discussion, event agenda hosting, group permissions, and moderation. Discourse is the single source of truth for user identity.
 
 The platform provides:
 
-1. **Zero-friction RSVP** for free community meetups via Discourse SSO into Pretix.
+1. **Forum-authenticated RSVP** for free community meetups via DiscourseConnect into Pretix.
 2. **Regional isolation** so local organizers can only see their own city's attendee data.
 3. **Template-driven consistency** so every meetup worldwide has identical checkout settings, branding, and QR code delivery.
 4. **Community-first event pages** where the Forum topic is the canonical event information page and Pretix handles RSVP and attendee management.
@@ -128,6 +128,7 @@ A hidden Pretix event (`ansible-meetup-template-v6`) that is never published. Al
 | `name_scheme` | `"full"` | Single name field (not given/family) |
 | `order_email_asked_twice` | `False` | No email confirmation step |
 | `payment_term_last` | `null` | No payment deadline (free) |
+| `pretix_discourse_auth_require_checkout_sso` | `True` | Require Ansible Forum sign-in for every public checkout |
 
 **Template Event Properties:**
 
@@ -139,7 +140,7 @@ A hidden Pretix event (`ansible-meetup-template-v6`) that is never published. Al
 | Public listing | `False` |
 | Timezone | `UTC` |
 | Currency | `USD` |
-| Plugins | Inherit Pretix's configured default plugins; provisioning does not override the plugin set |
+| Plugins | Includes `pretix_discourse_auth`; provisioning preserves other enabled plugins |
 | Default Item | `RSVP` — price `0.00`, `active: True`, `admission: True` |
 | Default Quota | `Capacity` — size `100`, linked to RSVP item |
 
@@ -200,6 +201,9 @@ Pass `--pretix`, `--forum`, or both to select the reconciliation phases. At leas
    - If no property named `forum_topic_url` in results:
      - `POST /api/v1/organizers/ansible-meetups/event_meta_properties/`
      - Payload: `{"name": "forum_topic_url", "default": "https://forum.ansible.com/c/events/8", "choices": []}`
+
+The Pretix phase also provisions the control-panel accounts named by `BOOTSTRAP_ADMIN_USERNAMES` in the auth plugin. It calls `POST /api/v1/organizers/ansible-meetups/discourse/bootstrap-users/`, an endpoint supplied by the plugin because Pretix's standard API has no user-creation endpoint. Authenticate with a Pretix site-admin token, a token belonging to the `Ansible Meetup Staff` team, a token with `organizer.teams:write` permission for the Meetup organizer, or a token with `event.settings.general:write` access to the Meetup template. The response includes each Forum username, Pretix user ID, and current `is_staff` state. Pretix's standard `/api/v1/me` endpoint only reports this flag for the authenticated user. The plugin endpoint reads it for the configured bootstrap accounts; the provisioner reports the result and warns if site-admin access still needs to be enabled manually.
+
 **Phase 3: Pretix Template**
 
 5. Create or reconcile template event:
@@ -207,13 +211,14 @@ Pass `--pretix`, `--forum`, or both to select the reconciliation phases. At leas
    - If absent:
      - `POST /api/v1/organizers/ansible-meetups/events/`
      - Payload sets the name, slug, `live=false`, `is_public=false`, `timezone="UTC"`, currency, and start date.
-   - On every run, reconcile `live=false`, `is_public=false`, and `timezone="UTC"`.
+   - On every run, reconcile `live=false`, `is_public=false`, `timezone="UTC"`, and ensure `pretix_discourse_auth` is enabled while preserving other plugins.
    - Do not send or verify `is_template`: Pretix's public event API does not expose that field. The private event is used as the clone source by its stable slug through `clone_from`.
    - Reconcile `pretix_passbook_backfield` through `events/{template}/item_meta_properties/`. This is separate from the organizer-level `forum_topic_url` event metadata property.
 
 6. Enforce template settings:
    - `PATCH /api/v1/organizers/ansible-meetups/events/ansible-meetup-template-v6/settings/`
-   - Payload: See "Master Template Settings" in Section 3.3.
+   - Payload: See "Master Template Settings" in Section 3.3, including `pretix_discourse_auth_require_checkout_sso=true`.
+   - This event-level setting applies to every product on the event, including tickets added later. Template cloning carries the setting to new events; existing events are not altered.
 
 7. Ensure template has a default item + quota:
    - `GET /api/v1/organizers/ansible-meetups/events/ansible-meetup-template-v6/items/`
@@ -496,7 +501,7 @@ The separate `meetup-pretix-discourse-auth` plugin owns SSO signature, nonce, ra
 
 - A Pretix lookup returning an error or unknown status is never treated as proof that an event does not exist; the operation stops with `ApiError`.
 - A city slug must match `^[a-z]+$`, be registered in `CITIES`, and equal its Pretix team display-name suffix normalized with Unicode NFKD, retaining only ASCII letters and lowercasing (`New York` → `newyork`, `São Paulo` → `saopaulo`). Update and deploy this tooling registry before provisioning or event creation. The auth plugin is city agnostic and resolves existing city teams dynamically; adding a city requires no edits or release in `pretix-discourse-auth`.
-- The auth plugin accepts only exact `^meetup-organisers-([a-z]+)$` Forum group claims for city access. Staff privileges come only from Pretix's `Ansible Meetup Staff` team or Pretix-managed `is_staff`; Forum claims cannot grant them. Organizer, staff-team, and Pretix staff accounts require a signed `confirmed_2fa=true` assertion. Every claimed organiser group must resolve to a unique Pretix team or that organizer login is denied; missing teams, duplicate teams, and normalization collisions fail closed.
+- The auth plugin accepts only exact `^meetup-organisers-([a-z]+)$` Forum group claims for city access. The Pretix phase creates or retrieves control-panel accounts for Forum usernames in the plugin's `BOOTSTRAP_ADMIN_USERNAMES` constant; an existing Pretix site administrator must manually set `is_staff` for any account that needs site-wide administration. Group claims cannot grant `is_staff`. Staff privileges also come from Pretix's `Ansible Meetup Staff` team. Organizers, staff-team members, and existing Pretix staff require a signed `confirmed_2fa=true` assertion. Every claimed organiser group must resolve to a unique Pretix team or that organizer login is denied; missing teams, duplicate teams, and normalization collisions fail closed.
 - The auth callback limits requests to 10 weighted attempts per client IP per 60 seconds; signature and nonce failures count twice. Rate-limit state uses the shared Pretix cache and fails closed if the cache is unavailable.
 - Discourse groups are reconciled by name on every provisioning run. Organiser groups are hidden (level 4), have staff-only member lists (level 3), and are managed by Forum admins; attendee groups and their member lists are staff-only (level 3). Organiser group permissions and moderator assignments are removed from every category except that group's own city subcategory. City Pretix teams are reconciled to the exact canonical event slug pattern; the Pretix-only staff team retains access to all events and is never populated by Forum claims. Provisioning errors are fatal.
 - Non-local `PRETIX_URL` values must use HTTPS so API tokens are not sent over cleartext HTTP.
@@ -645,17 +650,12 @@ GitHub Actions uses `astral-sh/setup-uv` to select Python 3.13, then runs `uv sy
 
 ## 10. Checkout Experience Configuration
 
-The Pretix checkout flow for authenticated attendees is:
+For events created from the current Meetup template, the public Pretix shop and embedded widget require an Ansible Forum sign-in before order placement. The checkout displays a sign-in step, redirects the attendee through DiscourseConnect, then returns to the selected tickets with the cart intact. The plugin creates or retrieves a Pretix customer account by stable Forum user ID, links the customer to the cart/order, and records the Forum-authenticated customer session. Pretix checks this step server-side before order confirmation, so password login alone cannot satisfy it. Invalid, cancelled, expired, and replayed callbacks fail closed.
 
-1. User clicks RSVP link → Pretix redirects to Discourse SSO.
-2. User authenticates on Discourse → redirect back to Pretix with signed payload.
-3. SSO plugin pre-fills email from payload. Name pre-filled if available.
-4. Checkout page shows: event name, single "Name" field (pre-filled, editable), RSVP button.
-5. No email confirmation step, no payment step, no invoice address, no copy-answers button.
-6. User submits → receives confirmation email with QR code and ICS calendar attachment.
+After sign-in, the checkout shows the event name, a single editable full-name field, and the RSVP action. There is no email confirmation, payment, invoice-address, or copy-answers step. The attendee receives a confirmation email with the QR code and ICS calendar attachment. Organizer-issued orders through Pretix admin or API remain administrative actions and do not use public checkout enforcement.
 
 **Name Behavior:**
-- Pre-populated from Discourse SSO `name` field during login.
+- Pre-populated from DiscourseConnect `name` field during sign-in.
 - User CAN edit their name during Pretix checkout.
 - Edits are stored ONLY in Pretix. The Discourse profile is NEVER modified.
 - Uses `name_scheme: "full"` — single text field, not given/family split.

@@ -15,10 +15,10 @@ These terms are used consistently throughout this document.
 | **Provider** | The application that authenticates users and asserts their identity. In this system, **Discourse** (`forum.ansible.com`) is the provider. Sometimes called "identity provider" or "IdP." |
 | **DiscourseConnect** | The SSO protocol used between consumer and provider. Formerly called "Discourse SSO." Uses HMAC-SHA256 signed payloads exchanged via browser redirects. |
 | **SSO payload** | The base64-encoded, HMAC-signed query string exchanged between consumer and provider. Contains identity fields (`external_id`, `email`, `groups`, etc.). |
-| **Privileged user** | A user with an exact `meetup-organisers-[a-z]+` claim, membership in a city organiser team, membership in the Pretix team `Ansible Meetup Staff`, or Pretix-owned `is_staff=true`. DiscourseConnect must attest that the required 2FA challenge succeeded before Pretix creates the session. |
+| **Privileged user** | A user with an exact `meetup-organisers-[a-z]+` claim, membership in a city organiser team, membership in the Pretix team `Ansible Meetup Staff`, or Pretix `is_staff=true`. DiscourseConnect must attest that the required 2FA challenge succeeded before Pretix creates the session. |
 | **Enrichment** | A server-to-server call from pretix to Discourse's Admin API to retrieve security metadata (silenced, suspended status) not available in the SSO payload. |
 | **RTBF** | Right To Be Forgotten. Refers to a Discourse user whose account has been anonymized. Discourse replaces the email with `{username}@anonymized.invalid`, changes the username to `anon{digits}`, and destroys all auth records. |
-| **Pretix staff** | A Pretix account whose `is_staff` permission is granted by Pretix administrator configuration. The plugin never reads a Forum staff group or changes this flag. |
+| **Pretix staff** | A Pretix account whose `is_staff` permission is granted by Pretix administrator configuration. The provisioner creates accounts for the plugin's bootstrap allowlist, but a Pretix administrator must set this flag manually. |
 | **Organiser group** | A Discourse group whose name fully matches `^meetup-organisers-([a-z]+)$`. Only this exact shape grants city-scoped team access. |
 | **Managed team** | A Pretix Team named `Ansible Meetup Organisers - {City}`. The tooling provisioner creates and reconciles teams; the auth plugin only manages user membership. |
 | **Staff team** | The Pretix-only team `Ansible Meetup Staff`. The provisioner creates it with access to all meetup events; Pretix admins alone manage its members. No Forum group maps to it. |
@@ -39,7 +39,7 @@ This system prioritizes security over availability. When in doubt:
 
 ### What it does
 
-A pretix plugin that replaces pretix's built-in username/password login for the **pretix control panel** (the admin/organizer interface) with Single Sign-On via a Discourse forum — specifically `forum.ansible.com`.
+A pretix plugin that adds DiscourseConnect login to the **pretix control panel** (the admin/organizer interface) and enforces Forum authentication during public ticket checkout for enabled events — specifically through `forum.ansible.com`.
 
 When an operator clicks "Log in with Discourse," they are redirected to Discourse, authenticate there, and are redirected back. The plugin then:
 
@@ -50,7 +50,7 @@ When an operator clicks "Log in with Discourse," they are redirected to Discours
 
 ### Core value proposition
 
-Any valid Forum user can sign in to Pretix as an attendee. Only users with an exact city organiser group claim receive membership in the matching Pretix team and its event permissions. Pretix staff access remains controlled by Pretix administrators.
+Any eligible Forum user can authenticate for public checkout. Only users with an exact city organiser group claim receive membership in the matching Pretix team and its event permissions. Site-admin access remains controlled by Pretix administrators. The provisioner can create initial control-panel accounts for its configured Forum usernames, but does not grant `is_staff`. Public attendee checkout creates a Pretix customer account, separate from the control-panel Pretix user account.
 
 ### Trust model
 
@@ -60,7 +60,7 @@ Discourse is the **provider** and **source of truth** for:
 - Moderation status (silenced, suspended)
 - 2FA challenge completion (via DiscourseConnect's signed `confirmed_2fa` assertion)
 
-Pretix is the **consumer**. It accepts any valid Forum identity as an attendee, uses exact organiser claims only for city-team membership, and uses the Admin API for moderation status. Pretix staff access is granted only by Pretix administrators; the plugin does not use Forum groups to grant or revoke `is_staff`.
+Pretix is the **consumer**. It accepts any valid Forum identity as an attendee, uses exact organiser claims only for city-team membership, and uses the Admin API for moderation status. The provisioner creates control-panel accounts for the explicit bootstrap username allowlist; Pretix administrators set or revoke `is_staff`. The plugin does not use Forum groups or SSO to grant or revoke `is_staff`.
 
 ---
 
@@ -120,7 +120,7 @@ Extract from the strictly base64-decoded and query-parsed payload. Duplicate par
 | `groups`         | No       | Comma-separated string            | Exact organiser group claims only |
 | `confirmed_2fa` | Required for privileged users | `"true"` only after the DiscourseConnect challenge succeeds | Positive 2FA assertion |
 
-The Discourse `admin` flag and all Forum staff groups are ignored. Pretix administrators own `is_staff`.
+The Discourse `admin` flag and all Forum staff groups are ignored. The provisioner uses `BOOTSTRAP_ADMIN_USERNAMES` to create or retrieve the corresponding Pretix control-panel accounts. A Pretix site administrator must set `is_staff` manually.
 
 If `external_id` or `email` is missing/empty, reject.
 
@@ -128,7 +128,7 @@ If `external_id` or `email` is missing/empty, reject.
 - Ignore all group claims except names fully matching `^meetup-organisers-([a-z]+)$`; malformed names using the organiser prefix reject the callback.
 - The city slug must contain lowercase ASCII letters only; hyphens, spaces, and numbers are not accepted.
 - Resolve the slug dynamically against existing city teams named `Ansible Meetup Organisers - {city}` within the configured Pretix organizer. The prefix must match exactly. Normalize the display-name suffix with Unicode NFKD, discard every character except ASCII letters, then lowercase; the result must equal the claimed slug. For example, `New York` resolves to `newyork` and `São Paulo` to `saopaulo`. Require exactly one match, including across normalization collisions; missing or ambiguous teams reject the callback before user provisioning.
-- A user is privileged when they have a valid exact city claim, already belong to a city organiser team or `Ansible Meetup Staff`, or already have Pretix-owned `is_staff=true`. The Forum cannot grant staff-team membership or alter the Pretix staff flag.
+- A user is privileged when they have a valid exact city claim, belong to the bootstrap-admin username allowlist, already belong to a city organiser team or `Ansible Meetup Staff`, or already have `is_staff=true`. The Forum cannot grant staff-team membership.
 
 #### Step 7: Positive 2FA assertion
 
@@ -192,7 +192,7 @@ Before creating or updating a pretix user, resolve every claimed organiser group
 
 #### Step 12: Pretix staff permission ownership
 
-The plugin never reads a Forum staff group and never writes `User.is_staff`. Pretix administrators grant and revoke site-wide staff access through Pretix configuration. Discourse group claims cannot grant or remove this permission.
+The auth plugin never reads a Forum staff group and never writes `User.is_staff`. Its authenticated bootstrap API endpoint creates or retrieves SSO-linked Pretix user accounts for the `BOOTSTRAP_ADMIN_USERNAMES` constant and returns each account's current `is_staff` value. A Pretix site administrator enables or revokes site-wide access through the Pretix user editor. The standard `/api/v1/me` endpoint only reports `is_staff` for the authenticated user.
 
 
 #### Step 13: Team sync (within a database transaction)
@@ -225,6 +225,21 @@ Team.objects.filter(organizer=ORGANIZER, name__in=expected_team_names)
 - Call pretix's `process_login(request, user, keep_logged_in=False)`.
 - The session cookie is browser-scoped (expires on browser close). Pretix enforces its configured relative idle timeout and absolute session limit independently.
 - Post-login redirect: `process_login` calls `backend.get_next_url(request)` which uses `request.GET.get("next")`. Pretix validates this against `url_has_allowed_host_and_scheme(next_url, allowed_hosts=None)`, which restricts to the current host — **no open redirect risk** (verified in pretix source).
+
+### Public Checkout SSO
+
+**Scope:** The event-level setting `pretix_discourse_auth_require_checkout_sso` makes Forum authentication mandatory in the public shop and embedded widget. The Meetup provisioner enables `pretix_discourse_auth` on the hidden template and reconciles this setting to `true`; Pretix cloning copies the enabled plugin and event setting to future events. Existing events are not changed. The setting covers every ticket/product on an enabled event, including products added later. Organizer-issued orders through the Pretix admin or API remain administrative actions.
+
+**Checkout flow:**
+
+1. `DiscourseCheckoutStep` is registered with Pretix's checkout-flow hook at priority 40, before the customer-account step. When the event setting is enabled, a guest or password-only customer must complete this step.
+2. The step links to `/_discourse/checkout/start/` with the event, organizer, validated checkout return path, and widget cart namespace. The start view confirms the event setting and that the selected cart still exists, then saves a separate checkout nonce and cart state in the attendee's Pretix session.
+3. The browser is redirected through DiscourseConnect using the shared SSO secret and `require_2fa=true`. The signed callback returns to `/_discourse/checkout/return/`; control-panel login continues to use `/_discourse/login/return/` and its independent session state.
+4. The callback validates the signature, single-use nonce and age, identity fields, account moderation status through the Forum Admin API, and the event/cart state. Cancelled, invalid, expired, or replayed callbacks fail closed.
+5. The plugin creates or retrieves an organizer-scoped Pretix customer by `forum:{external_id}`, a stable, namespaced Forum identifier. It never links an existing customer by email alone; an email collision without the matching Forum ID is rejected. The account is marked verified, gets an unusable Pretix password, and is attached to the cart and resulting order. The Pretix customer session also stores a server-side Forum-authentication marker bound to organizer and the namespaced external ID.
+6. The attendee returns to the checkout path with their cart. The custom step verifies both the Forum marker and cart/customer match. Pretix's checkout flow checks every prior step server-side before the confirmation step, so direct navigation to order confirmation cannot skip this requirement. The embedded widget uses a top-level Forum redirect and resumes the namespaced cart. Pretix password login by itself cannot satisfy the step.
+
+The callback uses a separate single-use nonce state from control-panel SSO, plus an atomic shared-cache replay claim. Every account linked through this flow has its Pretix password disabled, including an existing account found by Forum ID. Existing control-panel login behavior is unchanged. If customer account provisioning or Forum enrichment fails, checkout remains blocked.
 
 ### 3.3 Backend Visibility
 
@@ -315,10 +330,10 @@ Every rejection scenario in the callback flow, consolidated in one table. Authen
 pretix_discourse_auth/
     __init__.py          # Version, default_app_config
     apps.py              # Django AppConfig + PretixPluginMeta
-    backend.py           # DiscourseAuthBackend (login initiation)
-    views.py             # return_view (SSO callback + all business logic)
-    urls.py              # Single route: _discourse/login/return/
-    signals.py           # Empty (placeholder for future signal receivers)
+    backend.py           # DiscourseAuthBackend and checkout identity/session helpers
+    views.py             # Control-panel and public-checkout SSO callbacks
+    urls.py              # Control-panel and checkout SSO routes
+    signals.py           # Checkout step, event setting, and order validation
     locale/              # i18n translation files (de, de_Informal)
     static/              # Empty (placeholder)
     templates/           # Empty (placeholder)
@@ -356,16 +371,19 @@ The plugin **does not define its own database models**. It operates on pretix's 
 
 | Model          | How used | Verified details |
 |----------------|----------|------------------|
-| `User`         | Created/updated via `get_or_create_for_backend()`. Fields: `email`, `fullname`, Pretix-owned `is_staff`, auth backend linkage (`discourse` + `external_id`). | `is_staff` is never changed by this plugin. |
+| `User`         | Control-panel user created/updated via `get_or_create_for_backend()`. Fields include `email`, `fullname`, Pretix-managed `is_staff`, auth backend linkage (`discourse` + `external_id`). | The bootstrap endpoint does not change `is_staff`; a Pretix administrator manages it manually. |
+| `Customer`     | Public attendee account created/retrieved by `organizer` and namespaced stable Forum ID (`forum:{external_id}`); linked to the cart and resulting order. | Email-only account linking is rejected; password is unusable. |
 | `Team`         | Looked up by city slug **scoped to an organizer** (`ForeignKey` to `Organizer`). User added/removed via M2M `members` relation. The tooling provisioner creates and reconciles teams. | Team names are not globally unique. |
 | `Organizer`    | Looked up by slug from config `organizer` key for organizer claims. | Missing/invalid configuration blocks organizer claims only. |
-| Django Session/cache | The session stores nonce and timestamp; a shared Django cache backend atomically prevents nonce replay across concurrent callbacks. Production deployments must use a cache shared by all Pretix workers. | |
+| Django Session/cache | Separate session state is used for control-panel and checkout nonces. Checkout state also preserves the event/cart. A shared Django cache backend atomically prevents nonce replay across concurrent callbacks. Production deployments must use a cache shared by all Pretix workers. | |
 
 ### 4.6 URL routing
 
 | Method | Path                           | View           | Name     |
 |--------|--------------------------------|----------------|----------|
 | GET    | `/_discourse/login/return/`    | `return_view`  | `return` |
+| GET    | `/_discourse/checkout/start/`  | `checkout_start` | `checkout_start` |
+| GET    | `/_discourse/checkout/return/` | `checkout_return` | `checkout_return` |
 
 The URL is registered under the `plugins:pretix_discourse_auth` namespace.
 
@@ -417,11 +435,16 @@ The backend reads one validated settings object at module import time. Invalid D
 
 **Note:** Rejection logging details are defined in the [Rejection Matrix](#34-rejection-matrix) and are not duplicated here.
 
+Public checkout callbacks use the same rate limiter and Forum moderation enrichment as control-panel callbacks. Checkout provisioning denials log only the denial reason; do not log full SSO payloads, nonces, API keys, or callback query strings. Public attendee customer creation/update must not grant control-panel permissions.
+
 ### 5.3 Testing
 
 The rebuild must include:
 
 **Unit tests (mocked external dependencies):**
+- Checkout enforcement: guest and Pretix-password-only customer blocked; valid Forum session and matching cart/customer accepted; customer from another organizer rejected; Pretix's server-side checkout flow prevents reaching confirmation without completing the step; widget sign-in returns through the namespaced cart.
+- Checkout SSO callback: valid identity resumes the saved cart; customer is keyed by Forum ID; email collision without Forum ID, inactive customer, invalid/cancelled/expired/replayed callback, missing cart, disabled event setting, and Forum API failure all remain blocked.
+- Template reconciliation: enable the plugin and event setting, repair configuration drift idempotently, preserve unrelated plugins, and verify the clone source is the only event modified.
 - Signature verification: valid, tampered payload, tampered signature, empty, missing, trailing whitespace.
 - Nonce: valid, missing from session, mismatched, already consumed (replay), expired (>10 min), and future-dated.
 - Payload decoding: valid, invalid base64, invalid UTF-8, missing fields, `failed=true`.
@@ -565,7 +588,7 @@ All design decisions are resolved. No open questions remain.
 
 ### Q1: Pretix staff permissions — DECIDED
 
-Pretix administrators alone grant or revoke `is_staff` through Pretix configuration and manage membership of the Pretix-only `Ansible Meetup Staff` team. The Discourse auth plugin does not consume a Forum staff group, does not inspect Discourse's `admin` flag, and does not mutate Pretix staff status. Members of the staff team must pass DiscourseConnect's signed 2FA assertion. Create a Pretix break-glass administrator before enabling the SSO backend.
+The plugin's `BOOTSTRAP_ADMIN_USERNAMES` constant identifies which accounts the provisioner creates or retrieves through the plugin's authenticated API endpoint. Pretix administrators manually grant and revoke `is_staff` and manage membership of the Pretix-only `Ansible Meetup Staff` team. The plugin does not consume Forum staff groups or inspect Discourse's `admin` flag. Members of the staff team must pass DiscourseConnect's signed 2FA assertion. Keep a break-glass administrator available before enabling the SSO backend.
 
 ---
 
@@ -626,14 +649,17 @@ These items require human decisions or actions before the plugin can be deployed
 
 - [ ] **Create a break-glass local admin account** via `python manage.py createsuperuser`. This provides emergency access if Discourse is unavailable.
 - [ ] **Determine the organizer slug** — run `Organizer.objects.values_list('slug', flat=True)` in the pretix shell to list available organizers. Set this as `organizer` in `pretix.cfg`.
+- [ ] Install/upgrade the plugin on Pretix workers and restart Pretix so the event checkout hooks and API setting are available.
+- [ ] Run the Meetup provisioner; confirm it enabled `pretix_discourse_auth` and set `pretix_discourse_auth_require_checkout_sso=true` on the template while preserving other plugins.
 - [ ] Confirm the tooling provisioner created the city teams and scoped their permissions.
+- [ ] Clone a test event and verify both its public shop and embedded widget require Forum sign-in, preserve the selected cart, and attach the order to the Forum-linked Pretix customer.
 - [ ] **Configure `pretix.cfg`** with all required values. See [Appendix C](#appendix-c-config-quick-reference).
 - [ ] **Restart pretix** after config changes (config is loaded at module import time).
 
 ### 9.3 Verification steps
 
 - [ ] Confirm the "Log in with Discourse" button appears on the pretix login page. If it doesn't, check `pretix.log` for ERROR-level config validation messages.
-- [ ] Confirm Pretix admin configuration controls `is_staff` and only Pretix admins manage membership in `Ansible Meetup Staff`.
+- [ ] Confirm the bootstrap username allowlist is current, Pretix admins can grant or revoke `is_staff`, and only Pretix admins manage membership in `Ansible Meetup Staff`.
 - [ ] Test login with a user in `meetup-organisers-london` — verify team membership.
 - [ ] Test a matching organiser group without a Pretix team — login must fail before user provisioning.
 - [ ] Test a privileged response without `confirmed_2fa=true` — login must be rejected.
@@ -650,7 +676,7 @@ These are security tradeoffs the operator should understand and accept:
 
 1. **Fail-secure posture:** If the Discourse Admin API is unreachable (network issues, Discourse downtime, API key rotation), **all logins are blocked**. This is by design — security over availability. The break-glass local admin account provides emergency access. If this tradeoff is unacceptable, the code must be modified.
 
-2. **Pretix staff ownership:** `is_staff` is controlled in Pretix configuration only. This plugin never grants or revokes it based on Forum claims.
+2. **Pretix staff ownership:** Pretix administrators alone grant or revoke `is_staff`. The bootstrap endpoint creates linked accounts but does not grant site-admin status. Forum group claims never grant or revoke it.
 
 3. **Email conflict lockout:** If a user changes their Discourse email to one already claimed by another pretix user on a different auth backend, they are locked out (`EmailAddressTakenError`). This is a pretix limitation — the email update is hardcoded and cannot be skipped by the plugin. Resolution requires admin intervention.
 

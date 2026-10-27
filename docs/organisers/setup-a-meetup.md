@@ -17,3 +17,5 @@ The Community Team provisions the city and creates each event. This guide is for
 4. Review the topic on desktop and mobile, then reply to confirm it is ready to share.
 
 Pretix stores a backlink to the Forum topic. Event details are not copied or synchronized between the two services. If a registration setting or capacity needs changing, contact the Community Team.
+
+Attendees must sign in with an Ansible Forum account to register. The Pretix sign-in step returns them to checkout with their cart. Mention this when answering registration questions; the [attendee RSVP guide](../attendees/find-and-rsvp.md) explains the flow.

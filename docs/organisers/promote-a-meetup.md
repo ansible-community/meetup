@@ -7,6 +7,7 @@ Promote the Forum event topic so people can read the details and join the discus
 - Check the date, time zone, venue or online access, agenda, accessibility details, and RSVP link in the Forum topic.
 - Ask speakers and sponsors before using their names, logos, or social handles.
 - Make clear that attendance is free and that registration is through Pretix.
+- Tell prospective attendees that Forum sign-in is required to register, and link them to the [RSVP instructions](../attendees/find-and-rsvp.md) if helpful.
 
 ## Share the event
 

@@ -9,4 +9,4 @@ The Community Team maintains the shared event environment and helps local organi
 - [Community reports](reports.md)
 - [Troubleshooting](troubleshooting.md)
 
-The [tooling specification](../reference/tooling-specification.md) documents the automation and its configuration. The [authentication specification](../reference/pretix-discourse-auth-specification.md) describes the separate Pretix plugin.
+The [tooling specification](../reference/tooling-specification.md) documents the automation and its configuration. The [authentication specification](../reference/pretix-discourse-auth-specification.md) describes control-panel login and the required Forum sign-in for public checkout.

@@ -18,6 +18,7 @@ Ask the organiser for the city, title, date, start/end time and time zone, forma
    Without `--forum`, the command creates only the Pretix event and does not require Forum credentials or `--organiser`. See the [tooling specification](../reference/tooling-specification.md) for all options and validation rules.
 3. Review the Pretix registration page and, when `--forum` was used, the Forum topic and backlinks.
 4. When a Forum topic was created, check that its RSVP link opens the matching Pretix event and that the Pretix event links back to the topic.
-5. Give the organiser the relevant event URL and appropriate dashboard access; ask them to verify public-facing details before promotion.
+5. Verify the Pretix page and embedded event widget both require Ansible Forum sign-in before checkout. A successful sign-in should return to the selected tickets.
+6. Give the organiser the relevant event URL and appropriate dashboard access; ask them to verify public-facing details before promotion.
 
-Do not rely on changes in one service appearing in the other. Update the Forum topic and Pretix settings separately when required.
+The provisioned template enables the Forum SSO requirement at event level, so it applies to all tickets and products, including products added later. New events cloned from the template inherit the requirement. Existing events are not changed by template reconciliation. Do not rely on changes in one service appearing in the other. Update the Forum topic and Pretix settings separately when required.
