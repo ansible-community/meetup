@@ -8,10 +8,12 @@ import datetime as dt
 import json
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from tools.common.ansible_event_cities import CITIES, MEETUP_PRO_NON_CITY_GROUPS, normalize_city_name
 from tools.common.ansible_events_lib import ATTENDEE_GROUP_PREFIX, MIGRATED_GROUP_NAME, logger, pre_flight_checks
 from tools.common.reporting import (
+    ReportLink,
     ReportSection,
     ReportRow,
     group_members_by_name,
@@ -80,16 +82,31 @@ def meetup_group_rows(
     attendee_groups: list[str],
     members_by_group: dict[str, set[str]],
     invite_users_by_group: dict[str, set[str]],
+    invite_rows: list[ReportRow] | None = None,
 ) -> list[ReportRow]:
     """Join raw Meetup Pro group counts to matching Forum attendee groups."""
     attendee_prefix = f"{ATTENDEE_GROUP_PREFIX}-"
     forum_groups_by_slug = {name.removeprefix(attendee_prefix): name for name in attendee_groups}
     city_slugs_by_name = {normalize_city_name(name): city.slug for city in CITIES for name in (city.city, city.slug)}
+    invite_links_by_group: dict[str, tuple[ReportLink, bool]] = {}
+    for invite_row in invite_rows or []:
+        invite = invite_row.get("Invite")
+        groups = invite_row.get("Groups")
+        if not isinstance(invite, ReportLink) or not isinstance(groups, list):
+            continue
+        for group_name in groups:
+            if not isinstance(group_name, str) or group_name not in attendee_groups:
+                continue
+            existing = invite_links_by_group.get(group_name)
+            is_active = invite_row.get("Link status (API)") == "✓ Active (API)"
+            if existing is None or (is_active and not existing[1]):
+                invite_links_by_group[group_name] = (ReportLink(group_name, invite.href), is_active)
     rows: list[ReportRow] = []
     for source_group in snapshot["groups"]:
         if not isinstance(source_group, dict):
             raise ValueError("Meetup Pro group snapshot contains an invalid group")
         name = source_group.get("name")
+        urlname = source_group.get("urlname")
         city = source_group.get("city")
         country = source_group.get("country")
         count = source_group.get("members")
@@ -112,17 +129,24 @@ def meetup_group_rows(
             invite_usernames = {username.casefold() for username in invite_users_by_group.get(forum_group, set())}
             invite_members = sum(username.casefold() in invite_usernames for username in members_by_group[forum_group])
             forum_group_label = forum_group
+        forum_group_cell: str | ReportLink = forum_group_label
+        if forum_group is not None:
+            forum_group_cell = invite_links_by_group.get(forum_group, (None, False))[0] or (
+                f"{forum_group} (no invite link found)" if invite_rows is not None else forum_group
+            )
         rows.append(
             {
                 "Meetup Pro group": name,
                 "City": city,
                 "Country": country,
                 "Members": str(count),
-                "Forum attendee group": forum_group_label,
+                "Forum attendee group": forum_group_cell,
                 "Forum group members": str(forum_members),
                 "Current members who redeemed city link": str(invite_members),
             }
         )
+        if isinstance(urlname, str) and urlname:
+            rows[-1]["Meetup Pro group"] = ReportLink(name, f"https://www.meetup.com/{quote(urlname, safe='')}/")
     return sorted(
         rows,
         key=lambda row: (str(row["City"]).casefold(), str(row["Meetup Pro group"]).casefold()),
@@ -151,7 +175,9 @@ def generate_all_reports(output_path: Path | None = None) -> Path:
         attendee_group_list, invite_users_by_group, now=generated_at, members_by_group=members_by_group
     )
     badge_rows = build_badges_report(badge_group_names, members_by_group=members_by_group)
-    meetup_rows = meetup_group_rows(meetup_snapshot, attendee_group_list, members_by_group, invite_users_by_group)
+    meetup_rows = meetup_group_rows(
+        meetup_snapshot, attendee_group_list, members_by_group, invite_users_by_group, invite_rows
+    )
     snapshot_timestamp = meetup_snapshot["generated_at"]
     sections = [
         ReportSection("Organiser accounts", "organiser-accounts", ORGANISER_FIELDNAMES, organiser_rows),
