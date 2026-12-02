@@ -421,6 +421,53 @@ class TestPretixApiContract:
             "Ansible-pretix-discourse-auth/0.1.0 (+https://github.com/ansible-community/meetup-pretix-discourse-auth)"
         )
 
+    @pytest.mark.parametrize("error_name", ["ConnectionError", "Timeout"])
+    def test_api_client_retries_transient_get_failures(self, monkeypatch, error_name):
+        from tools.common import ansible_events_lib
+
+        client = ansible_events_lib.ApiClient("https://api.example/v1", {}, timeout=7)
+        error_type = getattr(ansible_events_lib.requests, error_name)
+        response = Mock(status_code=200)
+        request = Mock(side_effect=[error_type("remote disconnected"), response])
+        sleep = Mock()
+        monkeypatch.setattr(client.session, "request", request)
+        monkeypatch.setattr(ansible_events_lib.time, "sleep", sleep)
+
+        assert client.request("GET", "users") is response
+
+        assert request.call_count == 2
+        sleep.assert_called_once_with(1.0)
+
+    def test_api_client_bounds_transient_get_retries(self, monkeypatch):
+        from tools.common import ansible_events_lib
+
+        client = ansible_events_lib.ApiClient("https://api.example/v1", {}, timeout=7)
+        request = Mock(side_effect=ansible_events_lib.requests.ConnectionError("remote disconnected"))
+        sleep = Mock()
+        monkeypatch.setattr(client.session, "request", request)
+        monkeypatch.setattr(ansible_events_lib.time, "sleep", sleep)
+
+        with pytest.raises(ansible_events_lib.requests.ConnectionError):
+            client.request("GET", "users")
+
+        assert request.call_count == ansible_events_lib.API_CONNECTION_MAX_RETRIES + 1
+        assert sleep.call_count == ansible_events_lib.API_CONNECTION_MAX_RETRIES
+
+    def test_api_client_does_not_retry_mutating_requests(self, monkeypatch):
+        from tools.common import ansible_events_lib
+
+        client = ansible_events_lib.ApiClient("https://api.example/v1", {}, timeout=7)
+        request = Mock(side_effect=ansible_events_lib.requests.ConnectionError("remote disconnected"))
+        sleep = Mock()
+        monkeypatch.setattr(client.session, "request", request)
+        monkeypatch.setattr(ansible_events_lib.time, "sleep", sleep)
+
+        with pytest.raises(ansible_events_lib.requests.ConnectionError):
+            client.request("POST", "users", json={"name": "alice"})
+
+        request.assert_called_once()
+        sleep.assert_not_called()
+
     def test_discourse_request_uses_explicit_run_as_identity(self, monkeypatch):
         from tools.common import ansible_events_lib
 

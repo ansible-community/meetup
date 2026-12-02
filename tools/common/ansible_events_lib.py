@@ -75,6 +75,7 @@ MONTH_SLUGS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "o
 EVENT_SLUG_RE = re.compile(rf"^([a-z]+)-({'|'.join(MONTH_SLUGS)})-[0-9]{{4}}$")
 API_REQUEST_TIMEOUT_SECONDS = 10
 DISCOURSE_429_MAX_RETRIES = 3
+API_CONNECTION_MAX_RETRIES = 3
 
 # --- Pretix template ---
 TEMPLATE_SLUG = "ansible-meetup-template-v6"
@@ -141,7 +142,23 @@ class ApiClient:
                 url = f"{url}?{query}"
         kwargs.setdefault("timeout", self.timeout)
         kwargs.setdefault("allow_redirects", False)
-        return self.session.request(method, url, **kwargs)
+        for attempt in range(API_CONNECTION_MAX_RETRIES + 1):
+            try:
+                return self.session.request(method, url, **kwargs)
+            except (requests.ConnectionError, requests.Timeout):
+                if method.upper() != "GET" or attempt == API_CONNECTION_MAX_RETRIES:
+                    raise
+                delay = float(2**attempt)
+                logger.warning(
+                    "Transient API connection error for %s %s; retrying in %.1f seconds (%d/%d)",
+                    method,
+                    url,
+                    delay,
+                    attempt + 1,
+                    API_CONNECTION_MAX_RETRIES,
+                )
+                time.sleep(delay)
+        raise RuntimeError("API request retry loop exited without a response")
 
 
 PRETIX_CLIENT = ApiClient(
