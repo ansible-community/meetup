@@ -5,13 +5,14 @@ from __future__ import annotations
 
 import datetime as dt
 from typing import Any
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, urljoin, urlparse
 
 from tools.common.ansible_events_lib import (
     ATTENDEE_GROUP_PREFIX,
     BADGE_MEETUP_ATTENDEE,
     BADGE_MEETUP_MIGRATED,
     CITIES,
+    DISCOURSE_URL,
     INVITE_API_USERNAME,
     MIGRATED_GROUP_NAME,
     MEETUP_INVITE_DESCRIPTION_PREFIX,
@@ -20,6 +21,7 @@ from tools.common.ansible_events_lib import (
     logger,
 )
 from tools.common.reporting import (
+    ReportLink,
     ReportRow,
     discourse_get_json as get_json,
     group_members_by_name,
@@ -62,7 +64,7 @@ def attendee_group_names(groups: list[dict[str, Any]]) -> list[str]:
 
 
 def _invite_key(invite: dict[str, Any]) -> str | None:
-    """Get an invite key from an invite record, without exposing it in output."""
+    """Get an invite key from an invite record for internal lookup."""
     key = invite.get("invite_key")
     if isinstance(key, str) and key:
         return key
@@ -72,6 +74,21 @@ def _invite_key(invite: dict[str, Any]) -> str | None:
         if len(path_parts) >= 2 and path_parts[-2] == "invites":
             return path_parts[-1]
     return None
+
+
+def _invite_url(invite: dict[str, Any], key: str) -> str:
+    """Return the invite URL from the API, or its canonical Forum URL."""
+    expected_path = f"/invites/{quote(key, safe='')}"
+    invite_link = invite.get("link")
+    if isinstance(invite_link, str) and invite_link:
+        parsed_link = urlparse(invite_link)
+        forum_url = urlparse(DISCOURSE_URL)
+        if parsed_link.path.rstrip("/") == expected_path:
+            if parsed_link.scheme == forum_url.scheme and parsed_link.netloc == forum_url.netloc:
+                return invite_link
+            if not parsed_link.scheme and not parsed_link.netloc:
+                return urljoin(DISCOURSE_URL, invite_link)
+    return f"{DISCOURSE_URL}{expected_path}"
 
 
 def invite_metadata_by_key() -> dict[str, dict[str, Any]]:
@@ -105,6 +122,7 @@ def invite_metadata_by_key() -> dict[str, dict[str, Any]]:
                     raise ApiError("Discourse returned a duplicate invite key")
                 metadata_by_key[key] = {
                     "description": description if isinstance(description, str) else "Unnamed invite",
+                    "url": _invite_url(invite, key),
                     "groups": group_names,
                     "list_status": status,
                     "created_at": parse_created_at(invite.get("created_at")),
@@ -235,7 +253,7 @@ def invite_link_redemptions(
         )
         invite_rows.append(
             {
-                "Invite": metadata["description"],
+                "Invite": ReportLink(metadata["description"], metadata["url"]),
                 "Created (UTC)": metadata["created_at"].strftime("%Y-%m-%d %H:%M:%S")
                 if metadata["created_at"] is not None
                 else "Unknown",

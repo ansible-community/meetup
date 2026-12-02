@@ -199,8 +199,15 @@ def test_html_report_has_toc_anchors_and_sorted_bullet_cells() -> None:
     section = reporting.ReportSection(
         "Organisers & groups",
         "organisers",
-        ["Groups", "Locations", "Username"],
-        [{"Groups": ["zeta", "Alpha"], "Locations": ["Paris", "London"], "Username": "<alice>"}],
+        ["Groups", "Locations", "Username", "Invite"],
+        [
+            {
+                "Groups": ["zeta", "Alpha"],
+                "Locations": ["Paris", "London"],
+                "Username": "<alice>",
+                "Invite": reporting.ReportLink('Join "Ansible"', 'https://forum.ansible.com/invites/key?x="y"'),
+            }
+        ],
     )
     document = reporting.render_html_report(
         "Audit & report", [section], generated_at=dt.datetime(2026, 10, 26, tzinfo=dt.UTC)
@@ -218,6 +225,7 @@ def test_html_report_has_toc_anchors_and_sorted_bullet_cells() -> None:
     assert "<li>Alpha</li><li>zeta</li>" in document
     assert "<li>London</li><li>Paris</li>" in document
     assert "&lt;alice&gt;" in document
+    assert '<a href="https://forum.ansible.com/invites/key?x=&quot;y&quot;">Join &quot;Ansible&quot;</a>' in document
     assert "<ul><li>None</li></ul>" not in document
 
 
@@ -242,6 +250,7 @@ def test_invite_link_redemptions_reports_status_and_deduplicates_users(monkeypat
     metadata = {
         "london-key": {
             "description": "Join Ansible London",
+            "url": "https://forum.ansible.com/invites/london-key",
             "groups": {"meetup-attendee-london", MIGRATED_GROUP_NAME},
             "list_status": "pending",
             "created_at": now - dt.timedelta(days=1),
@@ -254,6 +263,7 @@ def test_invite_link_redemptions_reports_status_and_deduplicates_users(monkeypat
         },
         "expired-key": {
             "description": "Join Ansible Buenos Aires",
+            "url": "https://forum.ansible.com/invites/expired-key",
             "groups": {"meetup-attendee-buenosaires", MIGRATED_GROUP_NAME},
             "list_status": "expired",
             "created_at": now - dt.timedelta(days=3),
@@ -289,6 +299,8 @@ def test_invite_link_redemptions_reports_status_and_deduplicates_users(monkeypat
     assert users_by_group["meetup-attendee-london"] == {"alice"}
     assert users_by_group["meetup-attendee-buenosaires"] == {"bob"}
     assert london["Link status (API)"] == "✓ Active (API)"
+    assert isinstance(london["Invite"], reporting.ReportLink)
+    assert london["Invite"].href == "https://forum.ansible.com/invites/london-key"
     assert london["Group / role check"] == "✓ Correct"
     assert london["Redemptions / limit"] == "1 / 5000"
     assert london["Remaining uses"] == "4999"
@@ -459,6 +471,32 @@ def test_organiser_profile_marks_missing_2fa_unknown(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(audit_organisers, "user_badge_awards", lambda _username: [])
 
     assert audit_organisers.user_profile("alice")["2FA"] == "Unknown"
+
+
+def test_meetup_group_rows_match_registry_names_and_skip_non_city_groups() -> None:
+    snapshot = {
+        "groups": [
+            {"name": "Ansible Colombia", "city": "Medellín", "country": "co", "members": 10},
+            {"name": "Ansible Benelux", "city": "Amsterdam", "country": "nl", "members": 20},
+            {"name": "Ansible RDU", "city": "Durham", "country": "us", "members": 30},
+            {"name": "Ansible Virtual Meetups", "city": "Raleigh", "country": "us", "members": 40},
+        ]
+    }
+    attendee_groups = [
+        "meetup-attendee-medellin",
+        "meetup-attendee-benelux",
+        "meetup-attendee-durham",
+    ]
+    members_by_group = {name: {name} for name in attendee_groups}
+    invite_users_by_group = {name: {name} for name in attendee_groups}
+
+    rows = generate_all.meetup_group_rows(snapshot, attendee_groups, members_by_group, invite_users_by_group)
+    rows_by_name = {row["Meetup Pro group"]: row for row in rows}
+
+    assert rows_by_name["Ansible Colombia"]["Forum attendee group"] == "meetup-attendee-medellin"
+    assert rows_by_name["Ansible Benelux"]["Forum attendee group"] == "meetup-attendee-benelux"
+    assert rows_by_name["Ansible RDU"]["Forum attendee group"] == "meetup-attendee-durham"
+    assert "Ansible Virtual Meetups" not in rows_by_name
 
 
 def test_generate_all_collects_before_writing_and_uses_shared_timestamp(

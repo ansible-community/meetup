@@ -22,6 +22,17 @@ ReportCell = str | list[str]
 ReportRow = dict[str, ReportCell]
 
 
+class ReportLink(str):
+    """A report cell whose text is rendered as a hyperlink."""
+
+    href: str
+
+    def __new__(cls, label: str, href: str) -> ReportLink:
+        value = super().__new__(cls, label)
+        value.href = href
+        return value
+
+
 @dataclass(frozen=True)
 class ReportSection:
     """One independently built report section in a combined HTML document."""
@@ -117,6 +128,8 @@ def report_output_path(
 
 
 def _render_cell(value: ReportCell) -> str:
+    if isinstance(value, ReportLink):
+        return f'<a href="{html.escape(value.href, quote=True)}">{html.escape(value, quote=True)}</a>'
     if isinstance(value, list):
         items = sorted((item for item in value if item), key=str.casefold)
         if not items:

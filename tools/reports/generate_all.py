@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from tools.common.ansible_event_cities import CITIES, MEETUP_PRO_NON_CITY_GROUPS, normalize_city_name
 from tools.common.ansible_events_lib import ATTENDEE_GROUP_PREFIX, MIGRATED_GROUP_NAME, logger, pre_flight_checks
 from tools.common.reporting import (
     ReportSection,
@@ -83,6 +84,7 @@ def meetup_group_rows(
     """Join raw Meetup Pro group counts to matching Forum attendee groups."""
     attendee_prefix = f"{ATTENDEE_GROUP_PREFIX}-"
     forum_groups_by_slug = {name.removeprefix(attendee_prefix): name for name in attendee_groups}
+    city_slugs_by_name = {normalize_city_name(name): city.slug for city in CITIES for name in (city.city, city.slug)}
     rows: list[ReportRow] = []
     for source_group in snapshot["groups"]:
         if not isinstance(source_group, dict):
@@ -95,8 +97,12 @@ def meetup_group_rows(
             raise ValueError("Meetup Pro group snapshot contains invalid group names or locations")
         if not isinstance(count, int) or isinstance(count, bool) or count < 0:
             raise ValueError(f"Meetup Pro group {name!r} has an invalid member count")
-        city_slug = "".join(char for char in city.casefold() if char.isascii() and char.isalpha())
-        forum_group = forum_groups_by_slug.get(city_slug)
+        if name in MEETUP_PRO_NON_CITY_GROUPS:
+            continue
+        city_slug = city_slugs_by_name.get(normalize_city_name(city))
+        if city_slug is None:
+            city_slug = city_slugs_by_name.get(normalize_city_name(name))
+        forum_group = forum_groups_by_slug.get(city_slug) if city_slug is not None else None
         if forum_group is None:
             forum_members = 0
             invite_members = 0

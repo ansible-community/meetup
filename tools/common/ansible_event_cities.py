@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
+import unicodedata
 from collections.abc import Iterable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -134,6 +135,10 @@ MEETUP_PRO_COUNTRY_GROUPS: tuple[str, ...] = (
     # "Ansible Ireland",  # Current CSV row is Dublin; use city locations instead.
 )
 
+# Meetup Pro groups that do not represent a local city and should not appear in
+# the city-to-attendee-group audit.
+MEETUP_PRO_NON_CITY_GROUPS: frozenset[str] = frozenset({"Ansible Virtual Meetups"})
+
 # Previous cities
 # ===============
 # Historic meetup locations not represented by the current Meetup Pro city
@@ -251,6 +256,13 @@ PREVIOUS_CITIES: tuple[CityInfo, ...] = (
 #   uses the accepted English spelling.
 
 CITIES: tuple[CityInfo, ...] = MEETUP_PRO_CITIES + PREVIOUS_CITIES
+
+
+def normalize_city_name(name: str) -> str:
+    """Normalize a city label to the ASCII form used by attendee group slugs."""
+    decomposed = unicodedata.normalize("NFKD", name.casefold())
+    return "".join(char for char in decomposed if char.isascii() and char.isalpha())
+
 
 if any(city.latitude is None or city.longitude is None for city in CITIES):
     raise ValueError("Every city in CITIES must have latitude and longitude coordinates")
