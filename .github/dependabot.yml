@@ -1,15 +1,23 @@
 version: 2
+
+multi-ecosystem-groups:
+  all-updates:
+    schedule:
+      interval: weekly
+
 updates:
   - package-ecosystem: uv
     directory: /
-    schedule:
-      interval: weekly
+    multi-ecosystem-group: all-updates
+    patterns:
+      - "*"
     cooldown:
       default-days: 7
 
   - package-ecosystem: github-actions
     directory: /
-    schedule:
-      interval: weekly
+    multi-ecosystem-group: all-updates
+    patterns:
+      - "*"
     cooldown:
       default-days: 7
