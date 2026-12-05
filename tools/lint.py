@@ -34,7 +34,7 @@ def main() -> int:
         run("uv", "run", "ruff", "check", "tools/", "tests/")
         run("uv", "run", "ruff", "format", "--check", "tools/", "tests/")
         run("uv", "run", "pyright", "--verbose", "tools/")
-        run("uv", "run", "mkdocs", "build", "--strict")
+        run("uvx", "nox", "-s", "build")
     except subprocess.CalledProcessError as error:
         return error.returncode
     except OSError as error:

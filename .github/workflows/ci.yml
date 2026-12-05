@@ -36,7 +36,7 @@ jobs:
       - name: Type check
         run: uv run pyright --verbose tools/
       - name: Build documentation
-        run: uv run mkdocs build --strict
+        run: uvx nox -s build
       - name: Analyze GitHub Actions workflows with zizmor
         uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
         with:

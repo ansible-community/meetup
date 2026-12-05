@@ -1,6 +1,6 @@
 ---
 site_name: Ansible Community Meetups
-site_url: https://meetuptoolkit.readthedocs.io/
+site_url: https://docs.ansible.com/projects/meetup/en/latest/
 repo_url: https://github.com/ansible-community/meetup
 edit_uri: blob/main/docs
 strict: true
