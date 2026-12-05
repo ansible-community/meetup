@@ -23,13 +23,16 @@ from tools.common.reporting import (
     ReportLink,
     ReportSection,
     ReportRow,
-    group_members_by_name,
+    group_members_from_rows,
     list_discourse_groups,
     MEETUP_GROUP_SNAPSHOT_PATH,
     REPORT_INVITE_STATUS_ACTIVE,
     render_html_report,
     report_output_path,
+    run_data_explorer_query,
     write_private_html,
+    MEETUP_GROUP_MEMBERSHIP_QUERY_ID,
+    MEETUP_ORGANISER_REVIEW_QUERY_ID,
 )
 from tools.meetup_pro.meetup_pro_lib import PRO_NETWORK
 from tools.reports.audit_attendees import (
@@ -45,8 +48,13 @@ from tools.reports.audit_attendees import (
     invite_link_redemptions,
     parse_created_at,
 )
-from tools.reports.audit_organisers import FIELDNAMES as ORGANISER_FIELDNAMES
-from tools.reports.audit_organisers import build_report as build_organiser_report
+from tools.reports.audit_organisers import (
+    FIELDNAMES as ORGANISER_FIELDNAMES,
+    MEMBERSHIP_COLUMNS,
+    REVIEW_COLUMNS,
+    REVIEW_FIELDNAMES as ORGANISER_REVIEW_FIELDNAMES,
+    build_report as build_organiser_report,
+)
 
 LATEST_REPORT_PATH = Path("tools/output/community-audit.html")
 MEETUP_GROUP_FIELDNAMES = [
@@ -552,10 +560,12 @@ def generate_all_reports(output_path: Path | None = None) -> Path:
 
     meetup_snapshot = read_meetup_group_snapshot()
     groups = list_discourse_groups()
-    organiser_rows = build_organiser_report(groups)
+    membership_rows = run_data_explorer_query(MEETUP_GROUP_MEMBERSHIP_QUERY_ID, MEMBERSHIP_COLUMNS)
+    organiser_review_rows = run_data_explorer_query(MEETUP_ORGANISER_REVIEW_QUERY_ID, REVIEW_COLUMNS)
+    organiser_rows, organiser_security_rows = build_organiser_report(membership_rows, organiser_review_rows)
     attendee_group_list = attendee_group_names(groups)
     badge_group_names = list(dict.fromkeys([MIGRATED_GROUP_NAME, *attendee_group_list]))
-    members_by_group = group_members_by_name(badge_group_names)
+    members_by_group = group_members_from_rows(membership_rows, badge_group_names)
     invite_report = invite_link_redemptions(badge_group_names, now=generated_at)
     invite_users_by_group = invite_report.users_by_group
     invite_rows = invite_report.rows
@@ -581,6 +591,16 @@ def generate_all_reports(output_path: Path | None = None) -> Path:
     )
     sections = [
         ReportSection("Organiser accounts", "organiser-accounts", ORGANISER_FIELDNAMES, organiser_rows),
+        ReportSection(
+            "Organiser security and status review",
+            "organiser-security-status-review",
+            ORGANISER_REVIEW_FIELDNAMES,
+            organiser_security_rows,
+            description=(
+                "Current organiser accounts with at least one security or account-status review reason. "
+                "Review these records manually; the flags are not automatic removal instructions."
+            ),
+        ),
         ReportSection(
             "Meetup Pro source groups",
             "meetup-pro-source-groups",

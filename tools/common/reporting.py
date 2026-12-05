@@ -14,6 +14,9 @@ from urllib.parse import quote, urlencode
 
 from tools.common.ansible_events_lib import GROUP_MEMBERS_PAGE_SIZE, ApiError, discourse_req
 
+DATA_EXPLORER_RESULT_LIMIT = 10_000
+MEETUP_GROUP_MEMBERSHIP_QUERY_ID = 37
+MEETUP_ORGANISER_REVIEW_QUERY_ID = 38
 REPORT_OUTPUT_DIRECTORY = Path("tools/output")
 MEETUP_GROUP_SNAPSHOT_PATH = Path("tools/data/meetup-groups.json")
 REPORT_ICON_POSITIVE = "✅"
@@ -61,6 +64,47 @@ def response_records(data: dict[str, Any], key: str, endpoint: str) -> list[dict
     return value
 
 
+def run_data_explorer_query(query_id: int, required_columns: Iterable[str]) -> list[dict[str, Any]]:
+    """Run a no-parameter Data Explorer query and validate its complete tabular result."""
+    endpoint = f"admin/plugins/explorer/queries/{query_id}/run.json"
+    result = discourse_req(
+        "POST",
+        endpoint,
+        {"params": "{}", "limit": DATA_EXPLORER_RESULT_LIMIT},
+    )
+    if result.get("success") is not True or result.get("errors"):
+        raise ApiError(f"Discourse Data Explorer query {query_id} failed: {result.get('errors')!r}")
+
+    columns = result.get("columns")
+    rows = result.get("rows")
+    if not isinstance(columns, list) or any(not isinstance(column, str) for column in columns):
+        raise ApiError(f"Discourse Data Explorer query {query_id} returned invalid columns")
+    if len(columns) != len(set(columns)):
+        raise ApiError(f"Discourse Data Explorer query {query_id} returned duplicate column names")
+    if not isinstance(rows, list):
+        raise ApiError(f"Discourse Data Explorer query {query_id} returned invalid rows")
+    missing_columns = set(required_columns) - set(columns)
+    if missing_columns:
+        missing_column_list = ", ".join(sorted(missing_columns))
+        raise ApiError(f"Discourse Data Explorer query {query_id} is missing required columns: {missing_column_list}")
+
+    result_count = result.get("result_count")
+    if not isinstance(result_count, int) or isinstance(result_count, bool) or result_count < len(rows):
+        raise ApiError(f"Discourse Data Explorer query {query_id} returned an invalid result count")
+    if result_count > len(rows):
+        raise ApiError(
+            f"Discourse Data Explorer query {query_id} returned {len(rows)} of {result_count} rows; "
+            "increase its result limit or paginate the query"
+        )
+
+    records: list[dict[str, Any]] = []
+    for row_number, row in enumerate(rows, start=1):
+        if not isinstance(row, list) or len(row) != len(columns):
+            raise ApiError(f"Discourse Data Explorer query {query_id} returned malformed row {row_number}")
+        records.append(dict(zip(columns, row, strict=True)))
+    return records
+
+
 def list_discourse_groups() -> list[dict[str, Any]]:
     """Fetch all pages from the Discourse group directory."""
     groups: list[dict[str, Any]] = []
@@ -98,6 +142,32 @@ def group_member_usernames(group_name: str) -> set[str]:
 def group_members_by_name(group_names: Iterable[str]) -> dict[str, set[str]]:
     """Fetch memberships once per unique group name."""
     return {name: group_member_usernames(name) for name in dict.fromkeys(group_names)}
+
+
+def group_members_from_rows(membership_rows: list[dict[str, Any]], group_names: Iterable[str]) -> dict[str, set[str]]:
+    """Build username sets from a Data Explorer membership result, retaining empty groups."""
+    memberships = {name: set() for name in dict.fromkeys(group_names)}
+    seen_pairs: set[tuple[int, int]] = set()
+    for row in membership_rows:
+        group_id = row.get("group_id")
+        user_id = row.get("user_id")
+        group_name = row.get("group_name")
+        username = row.get("username")
+        if not isinstance(group_id, int) or isinstance(group_id, bool):
+            raise ApiError("Meetup group membership query returned an invalid group ID")
+        if not isinstance(user_id, int) or isinstance(user_id, bool):
+            raise ApiError("Meetup group membership query returned an invalid user ID")
+        if not isinstance(group_name, str) or not group_name:
+            raise ApiError("Meetup group membership query returned an invalid group name")
+        if not isinstance(username, str) or not username:
+            raise ApiError("Meetup group membership query returned a member without a username")
+        pair = (group_id, user_id)
+        if pair in seen_pairs:
+            raise ApiError("Meetup group membership query returned a duplicate group/user pair")
+        seen_pairs.add(pair)
+        if group_name in memberships:
+            memberships[group_name].add(username)
+    return memberships
 
 
 def usernames_for_groups(group_names: Iterable[str], memberships: dict[str, set[str]]) -> set[str]:
