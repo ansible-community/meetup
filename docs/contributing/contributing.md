@@ -12,8 +12,15 @@ The Ansible Community Meetup documentation is maintained in the open in [ansible
 3. Preview locally from the repository root:
 
    ```console
-   uv sync --group docs
-   uv run mkdocs serve
+   uvx nox -s serve
+   ```
+
+   Nox creates an isolated environment and installs the documentation
+   dependencies from `docs-requirements.txt`. The preview server supports
+   live reload. To run the same strict documentation build used by CI, run:
+
+   ```console
+   uvx nox -s build
    ```
 
 4. Check the page navigation and links, then submit a pull request explaining the reader task the change improves.
