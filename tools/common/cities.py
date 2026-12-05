@@ -82,10 +82,10 @@ def sort_cities(cities: Iterable[CityInfo]) -> list[CityInfo]:
     return sorted(cities, key=lambda city: city.city.casefold())
 
 
-# Current cities
-# ==============
+# Meetup Pro cities
+# =================
 # Existing city groups from Meetup Pro (tmp/meetup-groups.csv), sorted by
-# region, country, and city. The separate country-level group is below.
+# region, country, and city.
 MEETUP_PRO_CITIES: tuple[CityInfo, ...] = (
     CityInfo(
         "Americas", "Argentina", "buenosaires", "Buenos Aires", "America/Argentina/Buenos_Aires", -34.609558, -58.38879
@@ -128,30 +128,11 @@ MEETUP_PRO_CITIES: tuple[CityInfo, ...] = (
     CityInfo("Europe", "UK", "manchester", "Manchester", "Europe/London", 53.442462, -2.232455),
 )
 
-# Country-level Meetup Pro groups from tmp/meetup-groups.csv. Keep these
-# commented while city-level locations are available instead.
-MEETUP_PRO_COUNTRY_GROUPS: tuple[str, ...] = (
-    # "Ansible India",  # Use the city locations below instead.
-    # "Ansible Ireland",  # Current CSV row is Dublin; use city locations instead.
-)
-
-# Meetup Pro groups that do not represent a local city and should not appear in
-# the city-to-attendee-group audit.
-MEETUP_PRO_NON_CITY_GROUPS: frozenset[str] = frozenset({"Ansible Virtual Meetups"})
-
-# Previous cities
-# ===============
-# Historic meetup locations not represented by the current Meetup Pro city
-# groups above. Sorted by source region, country, and canonical city name.
-PREVIOUS_CITIES: tuple[CityInfo, ...] = (
-    CityInfo("APAC", "Australia", "brisbane", "Brisbane", "Australia/Brisbane", -27.468962, 153.023501),
-    CityInfo("APAC", "Australia", "canberra", "Canberra", "Australia/Sydney", -35.297591, 149.101268),
-    CityInfo("APAC", "Australia", "melbourne", "Melbourne", "Australia/Melbourne", -37.814245, 144.963173),
-    CityInfo("APAC", "Australia", "perth", "Perth", "Australia/Perth", -31.955897, 115.860578),
-    CityInfo("APAC", "China", "beijing", "Beijing", "Asia/Shanghai", 39.905714, 116.391297),
-    CityInfo("APAC", "China", "hangzhou", "Hangzhou", "Asia/Shanghai", 30.248963, 120.205234),
-    CityInfo("APAC", "China", "shanghai", "Shanghai", "Asia/Shanghai", 31.231271, 121.470015),
-    CityInfo("APAC", "Hong Kong", "hongkong", "Hong Kong", "Asia/Hong_Kong", 22.281833, 114.158283),
+# Additional active cities
+# ========================
+# Keep the India and Ireland city locations added after Meetup Pro, along with
+# NOVA and the retained New York, Portland, Quebec City, and Vancouver locations.
+ADDED_CITIES: tuple[CityInfo, ...] = (
     CityInfo("APAC", "India", "ahmedabad", "Ahmedabad", "Asia/Kolkata", 23.021537, 72.580057),
     CityInfo("APAC", "India", "aurangabad", "Aurangabad", "Asia/Kolkata", 19.877263, 75.339024),
     CityInfo("APAC", "India", "bangalore", "Bangalore", "Asia/Kolkata", 12.976794, 77.590082),
@@ -163,6 +144,39 @@ PREVIOUS_CITIES: tuple[CityInfo, ...] = (
     CityInfo("APAC", "India", "kolkata", "Kolkata", "Asia/Kolkata", 22.572646, 88.363895),
     CityInfo("APAC", "India", "mumbai", "Mumbai", "Asia/Kolkata", 19.054999, 72.869203),
     CityInfo("APAC", "India", "pune", "Pune", "Asia/Kolkata", 18.521374, 73.854507),
+    CityInfo("EMEA", "Ireland", "cork", "Cork", "Europe/Dublin", 51.898514, -8.472642),
+    CityInfo("EMEA", "Ireland", "waterford", "Waterford", "Europe/Dublin", 52.261, -7.111908),
+    CityInfo("NA", "Canada", "quebeccity", "Quebec City", "America/Toronto", 46.813743, -71.208406),
+    CityInfo("NA", "Canada", "vancouver", "Vancouver", "America/Vancouver", 49.260872, -123.113952),
+    CityInfo("NA", "USA", "newyork", "New York", "America/New_York", 40.712728, -74.006015),
+    CityInfo("NA", "USA", "nova", "NOVA", "America/New_York", 38.815636, -77.283685),
+    CityInfo("NA", "USA", "portland", "Portland", "America/Los_Angeles", 45.520247, -122.674194),
+)
+
+# Country-level Meetup Pro groups from tmp/meetup-groups.csv. Keep these
+# commented while city-level locations are available instead.
+MEETUP_PRO_COUNTRY_GROUPS: tuple[str, ...] = (
+    # "Ansible India",  # Use the city locations below instead.
+    # "Ansible Ireland",  # Current CSV row is Dublin; use city locations instead.
+)
+
+# Meetup Pro groups that do not represent a local city and should not appear in
+# the city-to-attendee-group audit.
+MEETUP_PRO_NON_CITY_GROUPS: frozenset[str] = frozenset({"Ansible Virtual Meetups"})
+
+# Archived cities
+# ===============
+# Historic locations retained here for possible reactivation. Operational
+# tools use CITIES, not this tuple. Sorted by source region, country, and city.
+ARCHIVED_CITIES: tuple[CityInfo, ...] = (
+    CityInfo("APAC", "Australia", "brisbane", "Brisbane", "Australia/Brisbane", -27.468962, 153.023501),
+    CityInfo("APAC", "Australia", "canberra", "Canberra", "Australia/Sydney", -35.297591, 149.101268),
+    CityInfo("APAC", "Australia", "melbourne", "Melbourne", "Australia/Melbourne", -37.814245, 144.963173),
+    CityInfo("APAC", "Australia", "perth", "Perth", "Australia/Perth", -31.955897, 115.860578),
+    CityInfo("APAC", "China", "beijing", "Beijing", "Asia/Shanghai", 39.905714, 116.391297),
+    CityInfo("APAC", "China", "hangzhou", "Hangzhou", "Asia/Shanghai", 30.248963, 120.205234),
+    CityInfo("APAC", "China", "shanghai", "Shanghai", "Asia/Shanghai", 31.231271, 121.470015),
+    CityInfo("APAC", "Hong Kong", "hongkong", "Hong Kong", "Asia/Hong_Kong", 22.281833, 114.158283),
     CityInfo("APAC", "Indonesia", "jakarta", "Jakarta", "Asia/Jakarta", -6.175405, 106.827168),
     CityInfo("APAC", "Japan", "tokyo", "Tokyo", "Asia/Tokyo", 35.67686, 139.763895),
     CityInfo("APAC", "Saudi Arabia", "dhahran", "Dhahran", "Asia/Riyadh", 26.296653, 50.120215),
@@ -180,8 +194,6 @@ PREVIOUS_CITIES: tuple[CityInfo, ...] = (
     CityInfo("EMEA", "Germany", "karlsruhe", "Karlsruhe", "Europe/Berlin", 49.00687, 8.40342),
     CityInfo("EMEA", "Greece", "athens", "Athens", "Europe/Athens", 37.975565, 23.734832),
     CityInfo("EMEA", "Greece", "crete", "Crete", "Europe/Athens", 35.308495, 24.463342),
-    CityInfo("EMEA", "Ireland", "cork", "Cork", "Europe/Dublin", 51.898514, -8.472642),
-    CityInfo("EMEA", "Ireland", "waterford", "Waterford", "Europe/Dublin", 52.261, -7.111908),
     CityInfo("EMEA", "Israel", "telaviv", "Tel Aviv", "Asia/Jerusalem", 32.0853, 34.781806),
     CityInfo("EMEA", "Italy", "catania", "Catania", "Europe/Rome", 37.502361, 15.087372),
     CityInfo("EMEA", "Italy", "milan", "Milan", "Europe/Rome", 45.464194, 9.189635),
@@ -209,8 +221,6 @@ PREVIOUS_CITIES: tuple[CityInfo, ...] = (
     CityInfo("LATAM", "Colombia", "barranquilla", "Barranquilla", "America/Bogota", 11.010192, -74.823179),
     CityInfo("LATAM", "Colombia", "bogota", "Bogotá", "America/Bogota", 4.653382, -74.083633),
     CityInfo("LATAM", "Peru", "lima", "Lima", "America/Lima", -12.045981, -77.030591),
-    CityInfo("NA", "Canada", "quebeccity", "Quebec City", "America/Toronto", 46.813743, -71.208406),
-    CityInfo("NA", "Canada", "vancouver", "Vancouver", "America/Vancouver", 49.260872, -123.113952),
     CityInfo("NA", "Mexico", "guadalajara", "Guadalajara", "America/Mexico_City", 20.678445, -103.335694),
     CityInfo("NA", "USA", "austin", "Austin", "America/Chicago", 30.264926, -97.747409),
     CityInfo("NA", "USA", "baltimore", "Baltimore", "America/New_York", 39.290882, -76.610759),
@@ -232,14 +242,11 @@ PREVIOUS_CITIES: tuple[CityInfo, ...] = (
     CityInfo("NA", "USA", "losangeles", "Los Angeles", "America/Los_Angeles", 34.053692, -118.242768),
     CityInfo("NA", "USA", "melbournefl", "Melbourne, Florida", "America/New_York", 28.078503, -80.607791),
     CityInfo("NA", "USA", "miami", "Miami", "America/New_York", 25.774157, -80.193597),
-    CityInfo("NA", "USA", "newyork", "New York", "America/New_York", 40.712728, -74.006015),
     # Regional group markers use the Fairfax County centroid for NOVA and the
     # San Francisco Bay Area centroid for SF Bay; neither label is one city.
-    CityInfo("NA", "USA", "nova", "NOVA", "America/New_York", 38.815636, -77.283685),
     CityInfo("NA", "USA", "philadelphia", "Philadelphia", "America/New_York", 39.952724, -75.163526),
     CityInfo("NA", "USA", "phoenix", "Phoenix", "America/Phoenix", 33.448437, -112.074141),
     CityInfo("NA", "USA", "pittsburgh", "Pittsburgh", "America/New_York", 40.440697, -80.002567),
-    CityInfo("NA", "USA", "portland", "Portland", "America/Los_Angeles", 45.520247, -122.674194),
     CityInfo("NA", "USA", "richmond", "Richmond", "America/New_York", 37.538509, -77.43428),
     CityInfo("NA", "USA", "saltlakecity", "Salt Lake City", "America/Denver", 40.75962, -111.886797),
     CityInfo("NA", "USA", "sandiego", "San Diego", "America/Los_Angeles", 32.715706, -117.163828),
@@ -255,7 +262,7 @@ PREVIOUS_CITIES: tuple[CityInfo, ...] = (
 #   Medellín, München, Montréal, São Paulo, Toruń, and Zürich. "Mexico City"
 #   uses the accepted English spelling.
 
-CITIES: tuple[CityInfo, ...] = MEETUP_PRO_CITIES + PREVIOUS_CITIES
+CITIES: tuple[CityInfo, ...] = MEETUP_PRO_CITIES + ADDED_CITIES
 
 
 def normalize_city_name(name: str) -> str:

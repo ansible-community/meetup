@@ -15,6 +15,8 @@ from tools.common.ansible_events_lib import (
     ORGANIZERS_GROUP_RE,
 )
 from tools.common.reporting import (
+    REPORT_ICON_NEGATIVE,
+    REPORT_ICON_POSITIVE,
     ReportRow,
     discourse_get_json as get_json,
     group_member_usernames,
@@ -98,9 +100,9 @@ def user_profile(username: str) -> dict[str, Any]:
 
     second_factor = user.get("second_factor_enabled")
     if second_factor is True:
-        two_factor = "Enabled"
+        two_factor = REPORT_ICON_POSITIVE
     elif second_factor is False:
-        two_factor = "Not enabled"
+        two_factor = REPORT_ICON_NEGATIVE
     else:
         two_factor = "Unknown"
 
@@ -108,7 +110,7 @@ def user_profile(username: str) -> dict[str, Any]:
     return {
         "2FA": two_factor,
         "Badges (speaker / organiser / attendee)": "".join(
-            "✅" if badge_id in badge_ids else "❌"
+            REPORT_ICON_POSITIVE if badge_id in badge_ids else REPORT_ICON_NEGATIVE
             for badge_id in (BADGE_MEETUP_SPEAKER, BADGE_MEETUP_ORGANIZER, BADGE_MEETUP_ATTENDEE)
         ),
         "Account created": _as_text(user.get("created_at")),

@@ -12,11 +12,13 @@ from collections.abc import Iterable
 from typing import Any
 from urllib.parse import quote, urlencode
 
-from tools.common.ansible_events_lib import ApiError, discourse_req
+from tools.common.ansible_events_lib import GROUP_MEMBERS_PAGE_SIZE, ApiError, discourse_req
 
-GROUP_MEMBERS_PAGE_SIZE = 200
 REPORT_OUTPUT_DIRECTORY = Path("tools/output")
 MEETUP_GROUP_SNAPSHOT_PATH = Path("tools/data/meetup-groups.json")
+REPORT_ICON_POSITIVE = "✅"
+REPORT_ICON_NEGATIVE = "❌"
+REPORT_INVITE_STATUS_ACTIVE = f"{REPORT_ICON_POSITIVE} Active (API)"
 
 ReportCell = str | list[str]
 ReportRow = dict[str, ReportCell]

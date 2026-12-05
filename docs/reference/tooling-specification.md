@@ -49,7 +49,7 @@ The Forum/Pretix tools use reusable Requests clients with shared base URLs, head
 
 ### Configuration: environment variables and constants
 
-The Forum/Pretix tools read these environment variables in `tools/common/ansible_events_lib.py`; the city registry is maintained separately in `tools/common/ansible_event_cities.py` and imported by the event, provisioning, and attendee scripts:
+The Forum/Pretix tools read these environment variables in `tools/common/ansible_events_lib.py`; the city registry is maintained separately in `tools/common/cities.py` and imported by the event, provisioning, and attendee scripts:
 
 | Variable | Required | Default | Used for |
 |---|---|---|---|
@@ -92,15 +92,18 @@ A frozen, slotted dataclass representing a meetup city.
 
 **Current Registry (immutable tuple):**
 
-`CITIES` is assembled from the Meetup Pro city groups and historic locations in
-`tools/common/ansible_event_cities.py`. Country-level Meetup Pro groups are
-recorded separately and are not treated as event cities. The source file keeps
-each section sorted by region, country, and city.
+`CITIES` is assembled from `MEETUP_PRO_CITIES` and `ADDED_CITIES` in
+`tools/common/cities.py`. `ADDED_CITIES` contains the active India and Ireland
+locations, NOVA, and retained New York, Portland, Quebec City, and Vancouver
+locations. `ARCHIVED_CITIES` preserves inactive historic locations for possible
+reactivation; active tooling does not include it in `CITIES`.
+Country-level Meetup Pro groups are recorded separately and are not treated as
+event cities. Keep each registry section sorted by region, country, and city.
 
 **Constraints:**
 - Each registry city must have both coordinates. `CityInfo` permits omitted coordinates for non-registry instances, but `CITIES` entries cannot omit them.
 - Coordinates are finite decimal-degree numbers: latitude is in `[-90, 90]` and longitude in `[-180, 180]`. Both must be present together.
-- The registry is an immutable `tuple[CityInfo, ...]`. City slugs and case-insensitive display names must be unique across `CITIES`; registry tests also check for duplicate slugs within `MEETUP_PRO_CITIES` and `PREVIOUS_CITIES` separately.
+- The active registry is an immutable `tuple[CityInfo, ...]`. City slugs and case-insensitive display names must be unique across `CITIES`; registry tests also check slugs within `MEETUP_PRO_CITIES`, `ADDED_CITIES`, and `ARCHIVED_CITIES`.
 - Each slug must match `^[a-z]+$`; each timezone must resolve through Python's IANA `zoneinfo` database.
 - CityInfo instances are frozen — no attribute mutation after construction.
 - Keep accepted Unicode spelling in city display names; Pretix and Discourse receive those labels in JSON. Slugs stay lowercase ASCII for identifiers.
@@ -228,7 +231,7 @@ Pass `--pretix`, `--forum`, or both to select the reconciliation phases. At leas
 
 **Phase 5: Discourse Subcategories and Access**
 
-13. For each city in the `CITIES` registry, reconcile its regional subcategory by parent and name. Set `everyone` to `create_post` (level 2: view and reply, but no new topics), and grant `full` (level 1) only to that city's organiser group. Do not grant category permissions to attendee groups; they are used for notifications. Set `moderating_group_ids` to that city's organiser group. Then remove registered organiser permissions and moderator assignments from every other category, considering only meetup-named groups. Set each organiser group's default notification level to Tracking for its own subcategory and apply that default to existing group members.
+13. For each city in the `CITIES` registry, reconcile its regional subcategory by parent and name. On creation only, extract the About topic ID from the category response's `topic_url` and call `PUT t/{id}/make_unlisted.json` to hide the auto-created topic. Set `everyone` to `create_post` (level 2: view and reply, but no new topics), and grant `full` (level 1) only to that city's organiser group. Do not grant category permissions to attendee groups; they are used for notifications. Set `moderating_group_ids` to that city's organiser group. Then remove registered organiser permissions and moderator assignments from every other category, considering only meetup-named groups. Set each organiser group's default notification level to Tracking for its own subcategory and apply that default to existing group members.
 
 #### Read-only Setup Diagnostics (`tools.environment.check_setup`)
 
@@ -426,8 +429,13 @@ Same typed contract as Pretix. Duplicate creation errors are not swallowed; prov
 |---|---|---|
 | `POST` | `admin/groups.json` | Create Discourse group |
 | `POST` | `categories.json` | Create regional subcategory |
+| `PUT` | `t/{id}/make_unlisted.json` | Unlist the auto-created About topic after category creation |
 | `GET` | `u/gundalow/invited/pending.json` | List pending invites for reconciliation |
 | `POST` | `invites.json` | Create city attendee invite link |
+| `GET` | `u/gundalow/invited/{pending,expired}.json` | Inventory invites for one-time archived-city cleanup |
+| `DELETE` | `invites/{id}.json` | Remove an exact archived-city invite during one-time cleanup |
+| `DELETE` | `admin/groups/{id}.json` | Remove an exact archived-city attendee or organiser group |
+| `DELETE` | `categories/{id}.json` | Remove the exact archived-city subcategory and its auto-created About topic |
 | `POST` | `posts.json` | Create forum topic (only with `--forum`) |
 | `PUT` | `posts/{id}.json` | Update post content (only with `--forum`) |
 
@@ -591,7 +599,7 @@ X and Bluesky include a fallback mechanism: if the primary text exceeds the char
   - `CityInfo.slug`: accepts lowercase ASCII letters and rejects non-matching forms such as hyphenated slugs.
   - `CityInfo` frozen: immutability enforcement.
   - `get_city`: exact lowercase match, rejects mixed-case and unregistered slugs, partial matches, empty strings, and surrounding spaces.
-  - `CITIES` registry in `tools/common/ansible_event_cities.py`: every city resolves by slug; required field types and coordinates validate; country names match the expected set; sections stay sorted; accepted Unicode spellings are preserved; slugs are unique within each registry and combined `CITIES`.
+  - City registries in `tools/common/cities.py`: active cities resolve by slug, archived cities do not; required fields and coordinates validate; active country names match the expected set; sections stay sorted; accepted Unicode spellings are preserved; active and archived slugs do not overlap.
   - Pretix URL building: trailing slashes, query strings, double slashes, empty endpoint.
   - Discourse URL building: slash stripping, nested paths.
   - `pre_flight_checks`: both vars set, missing discourse key, `require_discourse=False`.
@@ -656,7 +664,7 @@ The `teams` list endpoint is paginated via `pretix_list_all`. Other list endpoin
 
 ### Hardcoded Cities Registry
 
-The `CITIES` tuple is defined in `tools/common/ansible_event_cities.py`. Adding a new city requires a code change and deployment in this repo, followed by provisioning of its Forum group and Pretix team. The auth plugin resolves city teams dynamically and requires no city-specific code change or release. There is no database, config file, or API for dynamic city management.
+The `CITIES` tuple is defined in `tools/common/cities.py` as `MEETUP_PRO_CITIES + ADDED_CITIES`. Add an active Meetup Pro city to `MEETUP_PRO_CITIES`; add another active city, including a reactivated archived location, to `ADDED_CITIES`. `ARCHIVED_CITIES` is reference data only and is not provisioned. Adding an active city requires a code change and deployment in this repo, followed by provisioning of its Forum group and Pretix team. The auth plugin resolves city teams dynamically and requires no city-specific code change or release. There is no database, config file, or API for dynamic city management.
 
 ### Social Media Output
 

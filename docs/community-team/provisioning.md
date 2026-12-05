@@ -30,3 +30,13 @@ Use this procedure when installing or reconciling the shared Forum and Pretix se
 Provisioning reconciles named groups, invite links, and permissions. City invite links add new users to the matching `meetup-attendee-{slug}` group, allow up to 5,000 redemptions, and expire on 2030-01-01. Review the specification before changing access behavior.
 
 The provisioner sets `require_2fa=false` on the Pretix staff and city organiser teams. Pretix-managed 2FA is not required; privileged SSO logins are protected by Forum 2FA through DiscourseConnect.
+
+## One-time archived-city cleanup
+
+When retiring archived locations, start with a read-only plan:
+
+```shell
+uv run python -m tools.environment.archive_city_resources --dry-run
+```
+
+Review all deletion URLs and warnings. To run the cleanup, invoke the command without `--dry-run`; it prints the plan again and waits for `[yN]`. Only entering `y` or `Y` starts deletion. Any other response leaves Forum unchanged. Ambiguous or malformed state blocks cleanup for that city. This one-time utility connects only to Discourse, checks exact group/category/invite matches, reports member and owner counts, and does not connect to Pretix. Do not use it as part of routine provisioning.

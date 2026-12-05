@@ -13,7 +13,7 @@ from urllib.parse import urljoin, urlparse
 import requests  # type: ignore[reportMissingModuleSource]
 
 if TYPE_CHECKING:
-    from tools.common.ansible_event_cities import CityInfo
+    from tools.common.cities import CityInfo
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("ansible_meetups")
@@ -54,12 +54,14 @@ EVENTS_FORUM_URL = f"{DISCOURSE_URL}/c/events/8"
 
 # --- Discourse IDs ---
 DISCOURSE_PARENT_CATEGORY_ID = 8
+GROUP_MEMBERS_PAGE_SIZE = 200
 
 # --- Naming ---
 EVENT_NAME_PREFIX = "Ansible Meetup"
 ORGANISER_TEAM_PREFIX = "Ansible Meetup Organisers"
 ORGANISERS_GROUP_PREFIX = "meetup-organisers"
 INVITE_API_USERNAME = "gundalow"
+INVITE_LIST_STATUSES = ("pending", "expired")
 MEETUP_INVITE_DESCRIPTION_PREFIX = "Join Ansible "
 BADGE_MEETUP_SPEAKER = 123
 BADGE_MEETUP_ORGANIZER = 124
@@ -184,7 +186,7 @@ def get_city(name: str) -> CityInfo | None:
     """Look up a registered city slug. Returns None for malformed or unknown names."""
     if not CITY_SLUG_RE.fullmatch(name):
         return None
-    from tools.common.ansible_event_cities import CITIES
+    from tools.common.cities import CITIES
 
     for c in CITIES:
         if c.slug == name:
@@ -195,9 +197,9 @@ def get_city(name: str) -> CityInfo | None:
 def __getattr__(name: str) -> Any:
     """Keep the former city-registry exports available to existing callers."""
     if name in {"ATTENDEE_GROUP_PREFIX", "CITIES", "CityInfo"}:
-        from tools.common import ansible_event_cities
+        from tools.common import cities
 
-        return getattr(ansible_event_cities, name)
+        return getattr(cities, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

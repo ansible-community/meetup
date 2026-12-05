@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from tools.common.ansible_event_cities import CITIES, MEETUP_PRO_NON_CITY_GROUPS, normalize_city_name
+from tools.common.cities import CITIES, MEETUP_PRO_NON_CITY_GROUPS, normalize_city_name
 from tools.common.ansible_events_lib import (
     ATTENDEE_GROUP_PREFIX,
     MIGRATED_GROUP_NAME,
@@ -26,6 +26,7 @@ from tools.common.reporting import (
     group_members_by_name,
     list_discourse_groups,
     MEETUP_GROUP_SNAPSHOT_PATH,
+    REPORT_INVITE_STATUS_ACTIVE,
     render_html_report,
     report_output_path,
     write_private_html,
@@ -76,43 +77,44 @@ GRAPH_SERIES = (
 )
 
 
-def _source_organiser_coverage(organiser_rows: list[ReportRow], source_group_rows: list[ReportRow]) -> tuple[int, int]:
-    """Count source groups with a matching organiser group containing a member."""
-    city_slugs = {normalize_city_name(label): city.slug for city in CITIES for label in (city.city, city.slug)}
-    organiser_slugs: set[str] = set()
+def _city_organiser_coverage(organiser_rows: list[ReportRow]) -> tuple[int, int]:
+    """Count active city organiser groups that contain at least one member."""
+    registered_groups = {city.organiser_group for city in CITIES}
+    organiser_groups: set[str] = set()
     for row in organiser_rows:
         groups = row.get("Organiser groups")
         if not isinstance(groups, list):
             continue
         for group_name in groups:
-            if isinstance(group_name, str):
-                match = ORGANIZERS_GROUP_RE.fullmatch(group_name)
-                if match is not None:
-                    organiser_slugs.add(match.group(1))
+            if isinstance(group_name, str) and ORGANIZERS_GROUP_RE.fullmatch(group_name):
+                organiser_groups.add(group_name)
 
-    groups_with_organisers = 0
-    for row in source_group_rows:
-        city_name = row.get("City")
-        source_name = row.get("Meetup Pro group")
-        slug = city_slugs.get(normalize_city_name(city_name)) if isinstance(city_name, str) else None
-        if slug is None and isinstance(source_name, str):
-            slug = city_slugs.get(normalize_city_name(source_name))
-        groups_with_organisers += slug in organiser_slugs
-    return groups_with_organisers, len(source_group_rows)
+    return len(registered_groups & organiser_groups), len(CITIES)
 
 
-def _source_member_coverage(source_group_rows: list[ReportRow]) -> tuple[int, int]:
-    """Count source groups whose matching Forum attendee group has members."""
-    groups_with_members = 0
-    for row in source_group_rows:
-        members = row.get("Forum group members")
+def _city_attendee_coverage(attendee_rows: list[ReportRow]) -> tuple[int, int]:
+    """Count active city attendee groups that contain at least one member."""
+    registered_groups = {city.attendee_group for city in CITIES}
+    groups_with_members: set[str] = set()
+    for row in attendee_rows:
+        group_cell = row.get("Attendee group")
+        if isinstance(group_cell, str):
+            group_name = group_cell
+        elif isinstance(group_cell, list) and len(group_cell) == 1 and isinstance(group_cell[0], str):
+            group_name = group_cell[0]
+        else:
+            continue
+        if group_name not in registered_groups:
+            continue
+        members = row.get("Members")
         if not isinstance(members, str):
             continue
         try:
-            groups_with_members += int(members) > 0
+            if int(members) > 0:
+                groups_with_members.add(group_name)
         except (TypeError, ValueError):
             continue
-    return groups_with_members, len(source_group_rows)
+    return len(groups_with_members), len(CITIES)
 
 
 def _unique_migration_events(events: list[InviteRedemptionEvent]) -> list[InviteRedemptionEvent]:
@@ -385,11 +387,11 @@ def progress_overview_html(
 
     metric_cards = "".join(
         [
-            metric_card("Groups with 1+ organiser", group_value, "of Meetup Pro source groups"),
+            metric_card("Cities with 1+ organiser", group_value, "of registered cities"),
             metric_card(
-                "Groups with 1+ member",
+                "Cities with attendee group members",
                 member_group_value,
-                "Forum attendee groups with members · of Meetup Pro source groups",
+                "Forum attendee groups with members · of registered cities",
             ),
             metric_card("Migrated members", str(migrated_members), "current group members"),
             metric_card("Invite redeemers · today", period_value("today"), "UTC calendar day"),
@@ -485,7 +487,7 @@ def meetup_group_rows(
             if not isinstance(group_name, str) or group_name not in attendee_groups:
                 continue
             existing = invite_links_by_group.get(group_name)
-            is_active = invite_row.get("Link status (API)") == "✓ Active (API)"
+            is_active = invite_row.get("Link status (API)") == REPORT_INVITE_STATUS_ACTIVE
             if existing is None or (is_active and not existing[1]):
                 invite_links_by_group[group_name] = (ReportLink(group_name, invite.href), is_active)
     rows: list[ReportRow] = []
@@ -595,8 +597,8 @@ def generate_all_reports(output_path: Path | None = None) -> Path:
         ReportSection("Attendee groups and badges", "attendee-groups", COMBINED_ATTENDEE_FIELDNAMES, attendee_rows),
     ]
     overview_html = progress_overview_html(
-        organiser_coverage=_source_organiser_coverage(organiser_rows, meetup_rows),
-        member_coverage=_source_member_coverage(meetup_rows),
+        organiser_coverage=_city_organiser_coverage(organiser_rows),
+        member_coverage=_city_attendee_coverage(attendee_rows),
         migrated_members=len(members_by_group[MIGRATED_GROUP_NAME]),
         events=invite_report.events,
         timeline_available=invite_report.timeline_available,
