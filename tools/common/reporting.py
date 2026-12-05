@@ -14,6 +14,26 @@ from urllib.parse import quote, urlencode
 
 from tools.common.ansible_events_lib import GROUP_MEMBERS_PAGE_SIZE, ApiError, discourse_req
 
+DATA_EXPLORER_RESULT_LIMIT = 10_000
+MEETUP_GROUP_MEMBERSHIP_QUERY_ID = 37
+MEETUP_ORGANISER_REVIEW_QUERY_ID = 38
+MEETUP_USER_AUDIT_QUERY_ID = 39
+MEETUP_USER_AUDIT_COLUMNS = (
+    "user_id",
+    "username",
+    "created_at",
+    "last_seen_at",
+    "speaker_badge_award_count",
+    "organiser_badge_award_count",
+    "attendee_badge_award_count",
+    "migrated_badge_award_count",
+)
+MEETUP_USER_AUDIT_BADGE_COUNT_COLUMNS = (
+    "speaker_badge_award_count",
+    "organiser_badge_award_count",
+    "attendee_badge_award_count",
+    "migrated_badge_award_count",
+)
 REPORT_OUTPUT_DIRECTORY = Path("tools/output")
 MEETUP_GROUP_SNAPSHOT_PATH = Path("tools/data/meetup-groups.json")
 REPORT_ICON_POSITIVE = "✅"
@@ -61,6 +81,47 @@ def response_records(data: dict[str, Any], key: str, endpoint: str) -> list[dict
     return value
 
 
+def run_data_explorer_query(query_id: int, required_columns: Iterable[str]) -> list[dict[str, Any]]:
+    """Run a no-parameter Data Explorer query and validate its complete tabular result."""
+    endpoint = f"admin/plugins/explorer/queries/{query_id}/run.json"
+    result = discourse_req(
+        "POST",
+        endpoint,
+        {"params": "{}", "limit": DATA_EXPLORER_RESULT_LIMIT},
+    )
+    if result.get("success") is not True or result.get("errors"):
+        raise ApiError(f"Discourse Data Explorer query {query_id} failed: {result.get('errors')!r}")
+
+    columns = result.get("columns")
+    rows = result.get("rows")
+    if not isinstance(columns, list) or any(not isinstance(column, str) for column in columns):
+        raise ApiError(f"Discourse Data Explorer query {query_id} returned invalid columns")
+    if len(columns) != len(set(columns)):
+        raise ApiError(f"Discourse Data Explorer query {query_id} returned duplicate column names")
+    if not isinstance(rows, list):
+        raise ApiError(f"Discourse Data Explorer query {query_id} returned invalid rows")
+    missing_columns = set(required_columns) - set(columns)
+    if missing_columns:
+        missing_column_list = ", ".join(sorted(missing_columns))
+        raise ApiError(f"Discourse Data Explorer query {query_id} is missing required columns: {missing_column_list}")
+
+    result_count = result.get("result_count")
+    if not isinstance(result_count, int) or isinstance(result_count, bool) or result_count < len(rows):
+        raise ApiError(f"Discourse Data Explorer query {query_id} returned an invalid result count")
+    if result_count > len(rows):
+        raise ApiError(
+            f"Discourse Data Explorer query {query_id} returned {len(rows)} of {result_count} rows; "
+            "increase its result limit or paginate the query"
+        )
+
+    records: list[dict[str, Any]] = []
+    for row_number, row in enumerate(rows, start=1):
+        if not isinstance(row, list) or len(row) != len(columns):
+            raise ApiError(f"Discourse Data Explorer query {query_id} returned malformed row {row_number}")
+        records.append(dict(zip(columns, row, strict=True)))
+    return records
+
+
 def list_discourse_groups() -> list[dict[str, Any]]:
     """Fetch all pages from the Discourse group directory."""
     groups: list[dict[str, Any]] = []
@@ -100,23 +161,77 @@ def group_members_by_name(group_names: Iterable[str]) -> dict[str, set[str]]:
     return {name: group_member_usernames(name) for name in dict.fromkeys(group_names)}
 
 
+def group_members_from_rows(membership_rows: list[dict[str, Any]], group_names: Iterable[str]) -> dict[str, set[str]]:
+    """Build username sets from a Data Explorer membership result, retaining empty groups."""
+    memberships = {name: set() for name in dict.fromkeys(group_names)}
+    seen_pairs: set[tuple[int, int]] = set()
+    for row in membership_rows:
+        group_id = row.get("group_id")
+        user_id = row.get("user_id")
+        group_name = row.get("group_name")
+        username = row.get("username")
+        if not isinstance(group_id, int) or isinstance(group_id, bool):
+            raise ApiError("Meetup group membership query returned an invalid group ID")
+        if not isinstance(user_id, int) or isinstance(user_id, bool):
+            raise ApiError("Meetup group membership query returned an invalid user ID")
+        if not isinstance(group_name, str) or not group_name:
+            raise ApiError("Meetup group membership query returned an invalid group name")
+        if not isinstance(username, str) or not username:
+            raise ApiError("Meetup group membership query returned a member without a username")
+        pair = (group_id, user_id)
+        if pair in seen_pairs:
+            raise ApiError("Meetup group membership query returned a duplicate group/user pair")
+        seen_pairs.add(pair)
+        if group_name in memberships:
+            memberships[group_name].add(username)
+    return memberships
+
+
+def membership_user_ids_by_username(membership_rows: list[dict[str, Any]]) -> dict[str, int]:
+    """Build a stable username-to-user-ID index from Query 37 memberships."""
+    user_ids: dict[str, int] = {}
+    usernames: dict[int, str] = {}
+    for row in membership_rows:
+        username = row.get("username")
+        user_id = row.get("user_id")
+        if not isinstance(username, str) or not username:
+            raise ApiError("Meetup group membership query returned a member without a username")
+        if not isinstance(user_id, int) or isinstance(user_id, bool):
+            raise ApiError("Meetup group membership query returned an invalid user ID")
+        previous_id = user_ids.setdefault(username, user_id)
+        previous_username = usernames.setdefault(user_id, username)
+        if previous_id != user_id or previous_username != username:
+            raise ApiError("Meetup group membership query returned inconsistent user identity data")
+    return user_ids
+
+
+def format_utc_timestamp(value: dt.datetime | None) -> str:
+    """Render an optional timestamp in the report's ISO 8601 UTC format."""
+    if value is None:
+        return "Unknown"
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=dt.UTC)
+    return value.astimezone(dt.UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def parse_utc_timestamp(value: Any) -> dt.datetime | None:
+    """Parse an ISO or Data Explorer UTC timestamp and normalize it to UTC."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    timestamp = value.strip()
+    timestamp = f"{timestamp[:-4]}+00:00" if timestamp.endswith(" UTC") else timestamp.replace("Z", "+00:00")
+    try:
+        parsed = dt.datetime.fromisoformat(timestamp)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.UTC)
+    return parsed.astimezone(dt.UTC)
+
+
 def usernames_for_groups(group_names: Iterable[str], memberships: dict[str, set[str]]) -> set[str]:
     """Return the distinct usernames found in the requested group memberships."""
     return set().union(*(memberships[name] for name in group_names))
-
-
-def user_badge_awards(username: str) -> list[int]:
-    """Return badge IDs awarded to a user from Discourse's user-badges endpoint."""
-    endpoint = f"user-badges/{quote(username, safe='')}.json"
-    data = discourse_get_json(endpoint)
-    awards = response_records(data, "user_badges", endpoint)
-    badge_ids: list[int] = []
-    for award in awards:
-        badge_id = award.get("badge_id")
-        if not isinstance(badge_id, int) or isinstance(badge_id, bool):
-            raise ApiError(f"Discourse user badges for {username!r} contains an invalid badge ID")
-        badge_ids.append(badge_id)
-    return badge_ids
 
 
 def report_output_path(
