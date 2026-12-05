@@ -528,19 +528,26 @@ def test_generate_all_collects_before_writing_and_uses_shared_timestamp(
     monkeypatch.setattr(
         generate_all,
         "invite_link_redemptions",
-        lambda group_names, **_kwargs: ({name: {"alice"} for name in group_names}, []),
+        lambda group_names, **_kwargs: audit_attendees.InviteRedemptionReport(
+            {name: {"alice"} for name in group_names}, [], [], False
+        ),
     )
+
+    def build_badges(groups: list[str], **_kwargs: object) -> list[dict[str, str | list[str]]]:
+        return [
+            {
+                "Group": [group_name],
+                "Members": "1",
+                "Meetup attendee badge awards": "0",
+                "Meetup migrated badge awards": "1" if group_name == MIGRATED_GROUP_NAME else "0",
+            }
+            for group_name in groups
+        ]
+
     monkeypatch.setattr(
         generate_all,
         "build_badges_report",
-        lambda _groups, **_kwargs: [
-            {
-                "Group": [MIGRATED_GROUP_NAME],
-                "Members": "1",
-                "Meetup attendee badge awards": "0",
-                "Meetup migrated badge awards": "1",
-            }
-        ],
+        build_badges,
     )
 
     def build_attendee(groups: list[str], _users: set[str], **_kwargs: object) -> list[dict[str, object]]:
@@ -578,7 +585,8 @@ def test_generate_all_collects_before_writing_and_uses_shared_timestamp(
     assert 'href="#organiser-accounts"' in content
     assert 'href="#migrated-attendees"' in content
     assert 'href="#attendee-groups"' in content
-    assert 'href="#attendee-badges"' in content
+    assert "Attendee groups and badges" in content
+    assert 'href="#attendee-badges"' not in content
     assert content.index('href="#migrated-attendees"') < content.index('href="#attendee-groups"')
     assert content.count("<!doctype html>") == 1
     assert attendee_calls == [[MIGRATED_GROUP_NAME], ["meetup-attendee-london"]]
@@ -612,7 +620,9 @@ def test_generate_all_api_failure_does_not_write_partial_reports(
     monkeypatch.setattr(
         generate_all,
         "invite_link_redemptions",
-        lambda group_names, **_kwargs: ({name: {"alice"} for name in group_names}, []),
+        lambda group_names, **_kwargs: audit_attendees.InviteRedemptionReport(
+            {name: {"alice"} for name in group_names}, [], [], False
+        ),
     )
     monkeypatch.setattr(generate_all, "build_attendee_report", fail_attendee_report)
     monkeypatch.setattr(generate_all, "write_private_html", lambda _content, path, **_kwargs: writes.append(path))

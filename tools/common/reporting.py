@@ -41,6 +41,7 @@ class ReportSection:
     anchor: str
     fieldnames: list[str]
     rows: list[ReportRow]
+    description: str = ""
 
 
 def discourse_get_json(endpoint: str, *, run_as: str | None = None, **params: Any) -> dict[str, Any]:
@@ -163,23 +164,36 @@ def _render_section(section: ReportSection) -> str:
     )
     if not rows:
         rows = f'<tr><td colspan="{len(section.fieldnames)}">No records found.</td></tr>'
+    description = (
+        f'<p class="section-description">{html.escape(section.description)}</p>' if section.description else ""
+    )
 
     return (
         f'<section aria-labelledby="{anchor}">'
         f'<h2 id="{anchor}">{title}{_render_anchor_link(section.anchor, f"Link to {section.title} heading")}</h2>'
+        f"{description}"
         f"<table><thead><tr>{headers}</tr></thead><tbody>{rows}</tbody></table>"
         "</section>"
     )
 
 
-def render_html_report(title: str, sections: list[ReportSection], *, generated_at: dt.datetime) -> str:
-    """Render report sections with a linked table of contents and sorted cell lists."""
+def render_html_report(
+    title: str,
+    sections: list[ReportSection],
+    *,
+    generated_at: dt.datetime,
+    overview_html: str = "",
+    top_sections: list[ReportSection] | None = None,
+) -> str:
+    """Render report sections with an optional overview and sections before the contents list."""
     generated_display = generated_at.astimezone(dt.UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+    all_sections = [*(top_sections or []), *sections]
     toc = "\n".join(
         f'<li><a href="#{html.escape(section.anchor, quote=True)}">{html.escape(section.title)}</a></li>'
-        for section in sections
+        for section in all_sections
     )
     rendered_sections = "\n".join(_render_section(section) for section in sections)
+    rendered_top_sections = "\n".join(_render_section(section) for section in (top_sections or []))
 
     return f"""<!doctype html>
 <html lang="en">
@@ -212,11 +226,55 @@ def render_html_report(title: str, sections: list[ReportSection], *, generated_a
                        margin-left: .15rem; min-height: 1.75rem; min-width: 1.75rem; }}
     .heading-anchor:hover {{ background: #eef0f2; color: #111827; }}
     .heading-anchor:focus-visible {{ outline: 2px solid #2563eb; outline-offset: 2px; }}
+    .report-generated, .section-description {{ color: #4b5563; margin: .25rem 0 1rem; }}
+    .progress-overview {{ margin: 1.5rem 0; }}
+    .metric-grid {{ display: grid; gap: .75rem; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); }}
+    .metric-card {{ background: #f8f9fa; border: 1px solid #d5d8dc; border-radius: .5rem; padding: .9rem 1rem; }}
+    .metric-label {{ color: #4b5563; font-size: .85rem; margin: 0; }}
+    .metric-value {{ font-size: 1.6rem; font-weight: 650; line-height: 1.2; margin: .25rem 0 0; }}
+    .metric-note, .graph-note {{ color: #4b5563; font-size: .85rem; margin: .25rem 0 0; }}
+    .progress-graph {{ margin-top: 1.5rem; }}
+    .graph-controls {{ align-items: center; display: flex; flex-wrap: wrap;
+                       gap: .75rem; justify-content: space-between; }}
+    .graph-controls label {{ align-items: center; display: flex; gap: .5rem; }}
+    .graph-controls select {{ font: inherit; padding: .3rem .45rem; }}
+    .graph-controls select:focus-visible {{ outline: 2px solid #2563eb; outline-offset: 2px; }}
+    .chart-scroller {{ overflow-x: auto; }}
+    .daily-chart {{ display: block; max-width: none; }}
+    .daily-chart text {{ fill: #4b5563; font: 12px system-ui, sans-serif; }}
+    .daily-chart .grid-line {{ stroke: #d1d5db; stroke-width: 1; }}
+    .series-new {{ fill: #2563eb; }}
+    .series-existing {{ fill: #16a34a; }}
+    .series-unknown {{ fill: #9ca3af; }}
+    .series-cumulative {{ fill: none; pointer-events: none; stroke: #dc2626; stroke-width: 2.5; }}
+    .cumulative-axis {{ stroke: #dc2626; stroke-width: 1; }}
+    .cumulative-axis-label {{ fill: #dc2626 !important; }}
+    .graph-legend {{ display: flex; flex-wrap: wrap; gap: 1rem; list-style: none; margin: .25rem 0; padding: 0; }}
+    .graph-legend li {{ align-items: center; display: flex; gap: .4rem; }}
+    .legend-toggle {{ align-items: center; background: transparent; border: 0; color: inherit;
+                      cursor: pointer; display: flex; font: inherit; gap: .4rem; padding: .2rem .15rem; }}
+    .legend-toggle:focus-visible {{ outline: 2px solid #2563eb; outline-offset: 2px; }}
+    .legend-toggle[aria-pressed="false"] {{ opacity: .5; text-decoration: line-through; }}
+    .legend-swatch {{ border-radius: .15rem; display: inline-block; height: .8rem; width: .8rem; }}
+    .legend-swatch.series-new {{ background-color: #2563eb; }}
+    .legend-swatch.series-existing {{ background-color: #16a34a; }}
+    .legend-swatch.series-unknown {{ background-color: #9ca3af; }}
+    .legend-swatch.series-cumulative {{ background: transparent; border-radius: 0;
+                                        border-top: 2px solid #dc2626; height: 0; width: 1rem; }}
+    .chart-tooltip {{ background: #fff; border: 1px solid #9ca3af; border-radius: .35rem;
+                      box-shadow: 0 2px 8px #0002; padding: .55rem .7rem; position: fixed;
+                      z-index: 10; }}
+    .chart-tooltip div {{ align-items: center; display: flex; gap: .45rem; margin-top: .2rem; }}
+    .chart-tooltip[hidden] {{ display: none; }}
+    .bar-hit-area {{ fill: transparent; pointer-events: all; }}
     @media print {{ body {{ max-width: none; }} a {{ color: inherit; }} }}
   </style>
 </head>
 <body>
   <h1 id="report-title">{html.escape(title)}</h1>
+  <p class="report-generated">Generated {html.escape(generated_display)}</p>
+  {overview_html}
+  {rendered_top_sections}
   <nav id="table-of-contents" aria-label="Table of contents">
     <h2 id="contents-heading">Contents</h2>
     <ul>{toc}</ul>
