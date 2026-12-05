@@ -9,7 +9,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from tools.common import ansible_events_lib as api
-from tools.common.ansible_event_cities import CITIES, sort_cities
+from tools.common.cities import CITIES, sort_cities
 from tools.common.ansible_events_lib import (
     ANSIBLE_PRIMARY_COLOR,
     CODE_OF_CONDUCT_URL,

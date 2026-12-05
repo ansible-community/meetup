@@ -13,9 +13,46 @@ from tools.common.ansible_events_lib import (
     ApiError,
     MIGRATED_GROUP_NAME,
 )
+from tools.common.cities import ARCHIVED_CITIES, CITIES
 from tools.common import reporting
 from tools.meetup_pro import meetup_list_groups
 from tools.reports import audit_attendees, audit_organisers, generate_all
+
+
+def test_city_coverage_counts_only_active_registry_groups() -> None:
+    london = next(city for city in CITIES if city.slug == "london")
+    nova = next(city for city in CITIES if city.slug == "nova")
+    archived = next(city for city in ARCHIVED_CITIES if city.slug == "brisbane")
+
+    organiser_rows = [
+        {"Organiser groups": [london.organiser_group, archived.organiser_group]},
+        {"Organiser groups": [london.organiser_group, nova.organiser_group]},
+    ]
+    attendee_rows = [
+        {"Attendee group": [london.attendee_group], "Members": "3"},
+        {"Attendee group": [nova.attendee_group], "Members": "0"},
+        {"Attendee group": [archived.attendee_group], "Members": "7"},
+    ]
+
+    assert generate_all._city_organiser_coverage(organiser_rows) == (2, len(CITIES))
+    assert generate_all._city_attendee_coverage(attendee_rows) == (1, len(CITIES))
+
+
+def test_progress_overview_labels_coverage_as_registered_cities() -> None:
+    overview = generate_all.progress_overview_html(
+        organiser_coverage=(7, len(CITIES)),
+        member_coverage=(15, len(CITIES)),
+        migrated_members=0,
+        events=[],
+        timeline_available=False,
+        timeline_issue="No timeline data.",
+        generated_at=dt.datetime(2026, 12, 5, tzinfo=dt.UTC),
+    )
+
+    assert "Cities with 1+ organiser" in overview
+    assert "Cities with attendee group members" in overview
+    assert "of registered cities" in overview
+    assert "Meetup Pro source groups" not in overview
 
 
 def test_list_discourse_groups_paginates_and_keeps_empty_group_directory(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -274,6 +311,19 @@ def test_invite_link_redemptions_reports_status_and_deduplicates_users(monkeypat
             "grants_admin": False,
             "grants_moderator": False,
         },
+        "misconfigured-key": {
+            "description": "Join Ansible London (old configuration)",
+            "url": "https://forum.ansible.com/invites/misconfigured-key",
+            "groups": {"meetup-attendee-london", MIGRATED_GROUP_NAME},
+            "list_status": "pending",
+            "created_at": now - dt.timedelta(days=3),
+            "expires_at": now + dt.timedelta(days=1),
+            "max_redemptions_allowed": 5000,
+            "redemption_count": 0,
+            "expired": False,
+            "grants_admin": True,
+            "grants_moderator": False,
+        },
     }
     result = {
         "success": True,
@@ -296,16 +346,18 @@ def test_invite_link_redemptions_reports_status_and_deduplicates_users(monkeypat
     rows_by_invite = {row["Invite"]: row for row in rows}
     london = rows_by_invite["Join Ansible London"]
     buenos_aires = rows_by_invite["Join Ansible Buenos Aires"]
+    misconfigured = rows_by_invite["Join Ansible London (old configuration)"]
     assert users_by_group["meetup-attendee-london"] == {"alice"}
     assert users_by_group["meetup-attendee-buenosaires"] == {"bob"}
-    assert london["Link status (API)"] == "✓ Active (API)"
+    assert london["Link status (API)"] == "✅ Active (API)"
     assert isinstance(london["Invite"], reporting.ReportLink)
     assert london["Invite"].href == "https://forum.ansible.com/invites/london-key"
-    assert london["Group / role check"] == "✓ Correct"
+    assert london["Group / role check"] == "✅ Correct"
     assert london["Redemptions / limit"] == "1 / 5000"
     assert london["Remaining uses"] == "4999"
     assert london["Unique redemptions"] == "1"
-    assert buenos_aires["Link status (API)"] == "✗ Expired"
+    assert buenos_aires["Link status (API)"] == "❌ Expired"
+    assert misconfigured["Group / role check"] == "❌ Check configuration"
 
 
 def test_attendee_report_counts_cumulative_account_age_and_invite_percentage(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -457,7 +509,7 @@ def test_organiser_profile_formats_disabled_unknown_2fa(monkeypatch: pytest.Monk
     )
 
     assert audit_organisers.user_profile("alice") == {
-        "2FA": "Not enabled",
+        "2FA": "❌",
         "Badges (speaker / organiser / attendee)": "✅❌✅",
         "Account created": "2024-01-01T00:00:00Z",
         "Last seen": "Unknown",
@@ -471,6 +523,19 @@ def test_organiser_profile_marks_missing_2fa_unknown(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(audit_organisers, "user_badge_awards", lambda _username: [])
 
     assert audit_organisers.user_profile("alice")["2FA"] == "Unknown"
+
+
+def test_organiser_profile_marks_enabled_2fa_with_positive_icon(monkeypatch: pytest.MonkeyPatch) -> None:
+    responses = iter(
+        [
+            {"user": {"username": "alice", "id": 1, "second_factor_enabled": True}},
+            {"user": {"username": "alice"}},
+        ]
+    )
+    monkeypatch.setattr(audit_organisers, "get_json", lambda *_args, **_kwargs: next(responses))
+    monkeypatch.setattr(audit_organisers, "user_badge_awards", lambda _username: [])
+
+    assert audit_organisers.user_profile("alice")["2FA"] == "✅"
 
 
 def test_meetup_group_rows_match_registry_names_and_skip_non_city_groups() -> None:
@@ -513,7 +578,7 @@ def test_generate_all_collects_before_writing_and_uses_shared_timestamp(
             {
                 "Username": "alice",
                 "Organiser groups": ["meetup-organisers-london"],
-                "2FA": "Enabled",
+                "2FA": "✅",
                 "Badges (speaker / organiser / attendee)": "✅❌❌",
                 "Account created": "2024-01-01",
                 "Last seen": "2026-10-26",

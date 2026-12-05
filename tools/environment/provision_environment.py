@@ -12,7 +12,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from tools.common.ansible_event_cities import CITIES, CityInfo, sort_cities
+from tools.common.cities import CITIES, CityInfo, sort_cities
 from tools.common.ansible_events_lib import (
     ANSIBLE_PRIMARY_COLOR,
     ApiError,
@@ -904,6 +904,14 @@ def ensure_city_category_exists(plan: CityForumPlan, categories: list[dict[str, 
     category_id = category.get("id") if isinstance(category, dict) else None
     if isinstance(category_id, int):
         plan.category_id = category_id
+
+    topic_url = category.get("topic_url") if isinstance(category, dict) else None
+    if not isinstance(topic_url, str):
+        raise ApiError(f"Discourse category creation for {plan.city.city!r} returned no About topic URL")
+    about_topic_id = topic_url.rstrip("/").rsplit("/", 1)[-1]
+    if not about_topic_id.isdecimal():
+        raise ApiError(f"Discourse category creation for {plan.city.city!r} returned an invalid About topic URL")
+    discourse_req("PUT", f"t/{about_topic_id}/make_unlisted.json", {})
     return True
 
 

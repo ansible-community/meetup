@@ -11,7 +11,7 @@ Adding a city establishes the Forum space, organiser access, and Pretix team use
 
 ## Procedure
 
-1. Add the city to `tools/common/ansible_event_cities.py` in the appropriate registry section, following the [tooling specification](../reference/tooling-specification.md).
+1. Add the city to `tools/common/cities.py` in the appropriate active registry section, following the [tooling specification](../reference/tooling-specification.md): use `MEETUP_PRO_CITIES` for a Meetup Pro city and `ADDED_CITIES` for another active city. Keep entries sorted by region, country, and city.
 2. Review the diff, run the repository checks, and merge and deploy through the normal pull request workflow.
 3. [Provision the environment](provisioning.md) and verify the city category, `meetup-organisers-{city}` Forum group, and `Ansible Meetup Organisers - {city display name}` Pretix team. The auth plugin requires a unique matching city team under its configured Pretix organizer.
 4. Add the agreed organisers using [Managing organiser access](managing-organisers.md).
@@ -19,7 +19,7 @@ Adding a city establishes the Forum space, organiser access, and Pretix team use
 
 Each `CityInfo` entry stores the region, country, slug, display name, IANA time zone, latitude, and longitude, in that order. Coordinates are decimal degrees (WGS 84): latitude ranges from -90 to 90, and longitude from -180 to 180. Both coordinate values are required for every record in `CITIES`; the registry validates that they are paired and in range, while tests running in CI also check that they are finite floats. The city registry rejects duplicate slugs and display names. Coordinates are recorded for map use; no geocoding is performed. For a regional meetup such as NOVA, use a representative point for the area.
 
-For example, add a Meetup Pro city to `MEETUP_PRO_CITIES` as a `CityInfo` entry, keeping the section sorted by region, country, and city:
+For example, add a Meetup Pro city to `MEETUP_PRO_CITIES` as a `CityInfo` entry:
 
 ```python
 CityInfo(
@@ -34,3 +34,5 @@ CityInfo(
 ```
 
 Keep credentials and attendee data out of source control and pull request discussions.
+
+To reactivate an archived location, move its `CityInfo` entry from `ARCHIVED_CITIES` to `ADDED_CITIES`. `ARCHIVED_CITIES` is retained for reference and is not part of active provisioning or reporting.

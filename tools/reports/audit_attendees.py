@@ -16,6 +16,7 @@ from tools.common.ansible_events_lib import (
     CITIES,
     DISCOURSE_URL,
     INVITE_API_USERNAME,
+    INVITE_LIST_STATUSES,
     MIGRATED_GROUP_NAME,
     MEETUP_INVITE_DESCRIPTION_PREFIX,
     ApiError,
@@ -25,6 +26,9 @@ from tools.common.ansible_events_lib import (
 from tools.common.reporting import (
     ReportLink,
     ReportRow,
+    REPORT_ICON_NEGATIVE,
+    REPORT_ICON_POSITIVE,
+    REPORT_INVITE_STATUS_ACTIVE,
     discourse_get_json as get_json,
     group_members_by_name,
     response_records,
@@ -130,7 +134,7 @@ def _invite_url(invite: dict[str, Any], key: str) -> str:
 def invite_metadata_by_key() -> dict[str, dict[str, Any]]:
     """Look up gundalow's pending and expired invite links by key."""
     metadata_by_key: dict[str, dict[str, Any]] = {}
-    for status in ("pending", "expired"):
+    for status in INVITE_LIST_STATUSES:
         offset = 0
         endpoint = f"u/{INVITE_API_USERNAME}/invited/{status}.json"
         while True:
@@ -298,15 +302,15 @@ def invite_link_redemptions(
             or metadata["expired"] is True
             or (expires_at is not None and expires_at <= report_time)
         ):
-            link_status = "✗ Expired"
+            link_status = f"{REPORT_ICON_NEGATIVE} Expired"
         elif not usage_valid:
-            link_status = "✗ Usage limit unavailable"
+            link_status = f"{REPORT_ICON_NEGATIVE} Usage limit unavailable"
         elif remaining == 0:
-            link_status = "✗ No uses remaining"
+            link_status = f"{REPORT_ICON_NEGATIVE} No uses remaining"
         elif metadata["list_status"] == "pending" and expires_at is not None:
-            link_status = "✓ Active (API)"
+            link_status = REPORT_INVITE_STATUS_ACTIVE
         else:
-            link_status = "✗ Expiry unavailable"
+            link_status = f"{REPORT_ICON_NEGATIVE} Expiry unavailable"
 
         # Migration links should add exactly the city's attendee group and the
         # migration tracking group, with no staff role grants.
@@ -333,7 +337,11 @@ def invite_link_redemptions(
                 "Expires (UTC)": expires_at.strftime("%Y-%m-%d %H:%M:%S") if expires_at is not None else "Unknown",
                 "Groups": all_invite_groups,
                 "Link status (API)": link_status,
-                "Group / role check": "✓ Correct" if configuration_valid else "✗ Check configuration",
+                "Group / role check": (
+                    f"{REPORT_ICON_POSITIVE} Correct"
+                    if configuration_valid
+                    else f"{REPORT_ICON_NEGATIVE} Check configuration"
+                ),
                 "Redemptions / limit": f"{used} / {max_uses}" if usage_valid else "Unknown",
                 "Remaining uses": str(remaining) if remaining is not None else "Unknown",
                 "Unique redemptions": str(len(users_by_invite.get(invite_key, set()))),

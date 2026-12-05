@@ -7,11 +7,12 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from tools.common.ansible_event_cities import (
+from tools.common.cities import (
+    ADDED_CITIES,
+    ARCHIVED_CITIES,
     CITIES,
     CityInfo,
     MEETUP_PRO_CITIES,
-    PREVIOUS_CITIES,
 )
 from tools.common.ansible_events_lib import (
     CITY_SLUG_RE,
@@ -90,46 +91,24 @@ class TestCitiesRegistry:
             "Argentina",
             "Australia",
             "Brazil",
-            "Bulgaria",
             "Canada",
-            "China",
             "Colombia",
             "Czech Republic",
             "Denmark",
             "Finland",
             "France",
             "Germany",
-            "Greece",
-            "Hong Kong",
             "India",
-            "Indonesia",
             "Ireland",
-            "Israel",
             "Italy",
-            "Japan",
-            "Kenya",
-            "Latvia",
-            "Lebanon",
             "Mexico",
             "Netherlands",
             "New Zealand",
-            "Peru",
-            "Poland",
-            "Portugal",
-            "Romania",
-            "Russia",
-            "Saudi Arabia",
             "Singapore",
-            "South Africa",
-            "South Korea",
             "Spain",
             "Sweden",
-            "Switzerland",
-            "Taiwan",
-            "Thailand",
             "UK",
             "USA",
-            "Vietnam",
         }
     )
 
@@ -153,7 +132,8 @@ class TestCitiesRegistry:
         ("label", "cities"),
         [
             ("MEETUP_PRO_CITIES", MEETUP_PRO_CITIES),
-            ("PREVIOUS_CITIES", PREVIOUS_CITIES),
+            ("ADDED_CITIES", ADDED_CITIES),
+            ("ARCHIVED_CITIES", ARCHIVED_CITIES),
             ("CITIES", CITIES),
         ],
     )
@@ -173,11 +153,39 @@ class TestCitiesRegistry:
     def test_registry_covers_expected_countries(self) -> None:
         assert {city.country for city in CITIES} == self.expected_countries
 
+    def test_registry_split_keeps_requested_cities_and_archives_only_inactive_locations(self) -> None:
+        active_slugs = {city.slug for city in CITIES}
+        added_slugs = {city.slug for city in ADDED_CITIES}
+        archived_slugs = {city.slug for city in ARCHIVED_CITIES}
+
+        assert len(MEETUP_PRO_CITIES) == 35
+        assert len(ADDED_CITIES) == 18
+        assert len(ARCHIVED_CITIES) == 83
+        assert len(CITIES) == 53
+        assert "nova" in active_slugs
+        assert {
+            "ahmedabad",
+            "pune",
+            "cork",
+            "waterford",
+            "nova",
+            "newyork",
+            "portland",
+            "quebeccity",
+            "vancouver",
+        } <= added_slugs
+        assert "dublin" in {city.slug for city in MEETUP_PRO_CITIES}
+        assert not active_slugs & archived_slugs
+        assert active_slugs == {city.slug for city in MEETUP_PRO_CITIES} | added_slugs
+
+    def test_archived_city_is_not_resolved_as_active(self) -> None:
+        assert get_city("brisbane") is None
+        assert get_city("nova") is not None
+
     @pytest.mark.parametrize(
         ("slug", "city_name", "region", "country", "timezone"),
         [
             ("boise", "Boise", "NA", "USA", "America/Boise"),
-            ("brisbane", "Brisbane", "APAC", "Australia", "Australia/Brisbane"),
             ("bucharest", "Bucharest", "EMEA", "Romania", "Europe/Bucharest"),
             ("dhahran", "Dhahran", "APAC", "Saudi Arabia", "Asia/Riyadh"),
             ("nova", "NOVA", "NA", "USA", "America/New_York"),
@@ -187,15 +195,15 @@ class TestCitiesRegistry:
     def test_corrected_locations_have_expected_country_and_timezone(
         self, slug: str, city_name: str, region: str, country: str, timezone: str
     ) -> None:
-        city = get_city(slug)
-        assert city is not None
+        city = next(city for city in (*CITIES, *ARCHIVED_CITIES) if city.slug == slug)
         assert city.city == city_name
         assert city.region == region
         assert city.country == country
         assert city.timezone == timezone
+        assert get_city(slug) is (city if city in CITIES else None)
 
     def test_city_sections_are_sorted_by_region_country_and_city(self) -> None:
-        for cities in (MEETUP_PRO_CITIES, PREVIOUS_CITIES):
+        for cities in (MEETUP_PRO_CITIES, ADDED_CITIES, ARCHIVED_CITIES):
             keys = [(city.region.casefold(), city.country.casefold(), city.city.casefold()) for city in cities]
             assert keys == sorted(keys)
 
@@ -216,9 +224,9 @@ class TestCitiesRegistry:
         ],
     )
     def test_accepted_unicode_city_spellings_are_preserved(self, slug: str, city: str) -> None:
-        result = get_city(slug)
-        assert result is not None
+        result = next(city_info for city_info in (*CITIES, *ARCHIVED_CITIES) if city_info.slug == slug)
         assert result.city == city
+        assert get_city(slug) is (result if result in CITIES else None)
 
     def test_unicode_display_name_is_used_for_api_labels_with_ascii_slug(self) -> None:
         city = get_city("saopaulo")
