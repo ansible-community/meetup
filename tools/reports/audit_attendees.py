@@ -11,8 +11,6 @@ from urllib.parse import quote, urljoin, urlparse
 
 from tools.common.ansible_events_lib import (
     ATTENDEE_GROUP_PREFIX,
-    BADGE_MEETUP_ATTENDEE,
-    BADGE_MEETUP_MIGRATED,
     CITIES,
     DISCOURSE_URL,
     INVITE_API_USERNAME,
@@ -26,20 +24,22 @@ from tools.common.ansible_events_lib import (
 from tools.common.reporting import (
     ReportLink,
     ReportRow,
+    DATA_EXPLORER_RESULT_LIMIT,
     REPORT_ICON_NEGATIVE,
     REPORT_ICON_POSITIVE,
     REPORT_INVITE_STATUS_ACTIVE,
     discourse_get_json as get_json,
     group_members_by_name,
+    MEETUP_USER_AUDIT_BADGE_COUNT_COLUMNS,
+    membership_user_ids_by_username,
+    parse_utc_timestamp,
     response_records,
     usernames_for_groups,
-    user_badge_awards,
 )
 
 ACCOUNT_AGE_DAYS = (1, 2, 3, 4, 5, 10)
 ACCOUNT_CREATION_WINDOW = dt.timedelta(hours=24)
 INVITE_REDEMPTIONS_QUERY_ID = 34
-INVITE_QUERY_RESULT_LIMIT = 10_000
 
 FIELDNAMES = [
     "Attendee group",
@@ -165,8 +165,8 @@ def invite_metadata_by_key() -> dict[str, dict[str, Any]]:
                     "url": _invite_url(invite, key),
                     "groups": group_names,
                     "list_status": status,
-                    "created_at": parse_created_at(invite.get("created_at")),
-                    "expires_at": parse_created_at(invite.get("expires_at")),
+                    "created_at": parse_utc_timestamp(invite.get("created_at")),
+                    "expires_at": parse_utc_timestamp(invite.get("expires_at")),
                     "max_redemptions_allowed": invite.get("max_redemptions_allowed"),
                     "redemption_count": invite.get("redemption_count"),
                     "expired": invite.get("expired"),
@@ -190,7 +190,7 @@ def invite_link_redemptions(
     result = discourse_req(
         "POST",
         endpoint,
-        {"params": "{}", "limit": INVITE_QUERY_RESULT_LIMIT},
+        {"params": "{}", "limit": DATA_EXPLORER_RESULT_LIMIT},
     )
     if result.get("success") is not True or result.get("errors"):
         errors = result.get("errors")
@@ -252,7 +252,7 @@ def invite_link_redemptions(
         for group_name in wanted_groups.intersection(invite_groups):
             users_by_group[group_name].add(invitee.casefold())
         if timeline_available and MIGRATED_GROUP_NAME in invite_groups:
-            redeemed_at = parse_created_at(row[indices["redeemed_at"]])
+            redeemed_at = parse_utc_timestamp(row[indices["redeemed_at"]])
             if redeemed_at is None:
                 invalid_redemption_timestamps += 1
             else:
@@ -260,7 +260,7 @@ def invite_link_redemptions(
                     InviteRedemptionEvent(
                         invitee=invitee,
                         redeemed_at=redeemed_at,
-                        account_created_at=parse_created_at(row[indices["account_created_at"]]),
+                        account_created_at=parse_utc_timestamp(row[indices["account_created_at"]]),
                     )
                 )
 
@@ -365,27 +365,54 @@ def invite_link_redemptions(
     return InviteRedemptionReport(users_by_group, invite_rows, events, timeline_available, timeline_issue)
 
 
-def parse_created_at(value: Any) -> dt.datetime | None:
-    """Parse a Discourse account timestamp and normalize it to UTC."""
-    if not isinstance(value, str) or not value.strip():
-        return None
-    try:
-        created_at = dt.datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if created_at.tzinfo is None:
-        created_at = created_at.replace(tzinfo=dt.UTC)
-    return created_at.astimezone(dt.UTC)
+def user_audit_by_id(rows: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
+    """Validate Query 39 rows and index them by stable Forum user ID."""
+    audit_by_id: dict[int, dict[str, Any]] = {}
+    usernames: dict[str, int] = {}
+    for row in rows:
+        user_id = row.get("user_id")
+        username = row.get("username")
+        if not isinstance(user_id, int) or isinstance(user_id, bool):
+            raise ApiError("Meetup user audit query returned an invalid user ID")
+        if not isinstance(username, str) or not username:
+            raise ApiError("Meetup user audit query returned a user without a username")
+        if user_id in audit_by_id:
+            raise ApiError(f"Meetup user audit query returned duplicate user ID {user_id}")
+        if username.casefold() in usernames:
+            raise ApiError(f"Meetup user audit query returned duplicate username {username!r}")
+        usernames[username.casefold()] = user_id
+
+        normalized = dict(row)
+        for field in ("created_at", "last_seen_at"):
+            raw_value = row.get(field)
+            parsed_value = parse_utc_timestamp(raw_value)
+            if raw_value is not None and parsed_value is None:
+                raise ApiError(f"Meetup user audit query returned an invalid {field} for {username!r}")
+            normalized[field] = parsed_value
+        for field in MEETUP_USER_AUDIT_BADGE_COUNT_COLUMNS:
+            value = row.get(field)
+            if isinstance(value, str) and value.isdecimal():
+                value = int(value)
+            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                raise ApiError(f"Meetup user audit query returned an invalid {field} for {username!r}")
+            normalized[field] = value
+        audit_by_id[user_id] = normalized
+    return audit_by_id
 
 
-def account_created_at(username: str) -> dt.datetime | None:
-    """Fetch a user's account creation time, returning None if the field is absent."""
-    endpoint = f"u/{quote(username, safe='')}.json"
-    data = get_json(endpoint, skip_track_visit="true")
-    user = data.get("user")
-    if not isinstance(user, dict) or user.get("username") != username:
-        raise ApiError(f"Discourse profile response for {username!r} has invalid identity data")
-    return parse_created_at(user.get("created_at"))
+def user_audit_for_memberships(
+    membership_rows: list[dict[str, Any]], audit_by_id: dict[int, dict[str, Any]]
+) -> dict[str, dict[str, Any]]:
+    """Join Query 39 profile rows to Query 37 users and reject missing identities."""
+    audit_by_username: dict[str, dict[str, Any]] = {}
+    for username, user_id in membership_user_ids_by_username(membership_rows).items():
+        audit = audit_by_id.get(user_id)
+        if audit is None:
+            raise ApiError(f"Meetup user audit query omitted current member {username!r} (user ID {user_id})")
+        if str(audit.get("username", "")).casefold() != username.casefold():
+            raise ApiError(f"Meetup user audit query returned mismatched identity for user ID {user_id}")
+        audit_by_username[username] = audit
+    return audit_by_username
 
 
 def _account_age_counts(
@@ -415,15 +442,24 @@ def build_report(
     *,
     now: dt.datetime | None = None,
     members_by_group: dict[str, set[str]] | None = None,
+    user_audit_by_username: dict[str, dict[str, Any]] | None = None,
 ) -> list[ReportRow]:
     """Build one aggregate row for each attendee group."""
     report_time = (now or dt.datetime.now(dt.UTC)).astimezone(dt.UTC)
     if members_by_group is None:
         members_by_group = group_members_by_name(groups)
+    if user_audit_by_username is None:
+        raise ApiError("Meetup user audit data from Data Explorer query 39 is required")
     all_usernames = usernames_for_groups(groups, members_by_group)
-    created_at_by_username = {
-        username: account_created_at(username) for username in sorted(all_usernames, key=str.casefold)
-    }
+    created_at_by_username: dict[str, dt.datetime | None] = {}
+    for username in sorted(all_usernames, key=str.casefold):
+        audit = user_audit_by_username.get(username)
+        if audit is None:
+            raise ApiError(f"Meetup user audit data is missing for current member {username!r}")
+        created_at = audit.get("created_at")
+        if created_at is not None and not isinstance(created_at, dt.datetime):
+            raise ApiError(f"Meetup user audit data has an invalid created_at for {username!r}")
+        created_at_by_username[username] = created_at
 
     rows: list[ReportRow] = []
     for group_name in groups:
@@ -449,14 +485,21 @@ def build_report(
     return rows
 
 
-def build_badges_report(groups: list[str], *, members_by_group: dict[str, set[str]] | None = None) -> list[ReportRow]:
+def build_badges_report(
+    groups: list[str],
+    *,
+    members_by_group: dict[str, set[str]] | None = None,
+    user_audit_by_username: dict[str, dict[str, Any]] | None = None,
+) -> list[ReportRow]:
     """Count attendee and migrated badge awards among members of each group."""
     if members_by_group is None:
         members_by_group = group_members_by_name(groups)
+    if user_audit_by_username is None:
+        raise ApiError("Meetup user audit data from Data Explorer query 39 is required")
     all_usernames = usernames_for_groups(groups, members_by_group)
-    badge_awards_by_username = {
-        username: user_badge_awards(username) for username in sorted(all_usernames, key=str.casefold)
-    }
+    missing_users = sorted(all_usernames - user_audit_by_username.keys(), key=str.casefold)
+    if missing_users:
+        raise ApiError(f"Meetup user audit data is missing current member {missing_users[0]!r}")
 
     rows: list[ReportRow] = []
     for group_name in groups:
@@ -466,10 +509,10 @@ def build_badges_report(groups: list[str], *, members_by_group: dict[str, set[st
                 "Group": [group_name],
                 "Members": str(len(usernames)),
                 "Meetup attendee badge awards": str(
-                    sum(badge_awards_by_username[username].count(BADGE_MEETUP_ATTENDEE) for username in usernames)
+                    sum(user_audit_by_username[username]["attendee_badge_award_count"] for username in usernames)
                 ),
                 "Meetup migrated badge awards": str(
-                    sum(badge_awards_by_username[username].count(BADGE_MEETUP_MIGRATED) for username in usernames)
+                    sum(user_audit_by_username[username]["migrated_badge_award_count"] for username in usernames)
                 ),
             }
         )

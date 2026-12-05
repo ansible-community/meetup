@@ -7,9 +7,6 @@ from pathlib import Path
 import pytest
 
 from tools.common.ansible_events_lib import (
-    BADGE_MEETUP_ATTENDEE,
-    BADGE_MEETUP_MIGRATED,
-    BADGE_MEETUP_SPEAKER,
     ApiError,
     MIGRATED_GROUP_NAME,
 )
@@ -130,17 +127,69 @@ def test_group_members_by_name_deduplicates_group_requests(monkeypatch: pytest.M
     assert reporting.usernames_for_groups([], {}) == set()
 
 
-def test_user_badge_awards_returns_ids_and_rejects_invalid_values(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_run_data_explorer_query_validates_result_and_uses_shared_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, str, dict[str, object]]] = []
+
+    def request(method: str, endpoint: str, payload: dict[str, object]) -> dict[str, object]:
+        calls.append((method, endpoint, payload))
+        return {"success": True, "columns": ["user_id", "username"], "rows": [[1, "alice"]], "result_count": 1}
+
+    monkeypatch.setattr(reporting, "discourse_req", request)
+
+    assert reporting.run_data_explorer_query(39, ["user_id", "username"]) == [{"user_id": 1, "username": "alice"}]
+    assert calls == [
+        (
+            "POST",
+            "admin/plugins/explorer/queries/39/run.json",
+            {"params": "{}", "limit": reporting.DATA_EXPLORER_RESULT_LIMIT},
+        )
+    ]
+
+
+def test_run_data_explorer_query_rejects_truncated_results(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         reporting,
-        "discourse_get_json",
-        lambda _endpoint: {"user_badges": [{"badge_id": 123}, {"badge_id": 124}]},
+        "discourse_req",
+        lambda *_args, **_kwargs: {
+            "success": True,
+            "columns": ["user_id"],
+            "rows": [[1]],
+            "result_count": 2,
+        },
     )
-    assert reporting.user_badge_awards("alice") == [123, 124]
 
-    monkeypatch.setattr(reporting, "discourse_get_json", lambda _endpoint: {"user_badges": [{"badge_id": True}]})
-    with pytest.raises(ApiError, match="invalid badge ID"):
-        reporting.user_badge_awards("alice")
+    with pytest.raises(ApiError, match="returned 1 of 2 rows"):
+        reporting.run_data_explorer_query(39, ["user_id"])
+
+
+def test_user_audit_rows_validate_and_join_by_user_id() -> None:
+    rows = [
+        {
+            "user_id": 7,
+            "username": "Alice",
+            "created_at": "2026-10-25 12:00:00 UTC",
+            "last_seen_at": None,
+            "speaker_badge_award_count": "1",
+            "organiser_badge_award_count": 0,
+            "attendee_badge_award_count": 2,
+            "migrated_badge_award_count": 0,
+        }
+    ]
+
+    by_id = audit_attendees.user_audit_by_id(rows)
+    joined = audit_attendees.user_audit_for_memberships(
+        [_membership_row(1, "meetup-attendee-london", 7, "Alice")], by_id
+    )
+
+    assert joined["Alice"]["created_at"] == dt.datetime(2026, 10, 25, 12, tzinfo=dt.UTC)
+    assert joined["Alice"]["speaker_badge_award_count"] == 1
+
+    with pytest.raises(ApiError, match="duplicate user ID"):
+        audit_attendees.user_audit_by_id([*rows, *rows])
+    with pytest.raises(ApiError, match="mismatched identity"):
+        audit_attendees.user_audit_for_memberships(
+            [_membership_row(1, "meetup-attendee-london", 7, "different")], by_id
+        )
 
 
 def test_fetch_all_groups_paginates_and_preserves_member_counts() -> None:
@@ -373,22 +422,15 @@ def test_attendee_report_counts_cumulative_account_age_and_invite_percentage(mon
         "charlie": now - dt.timedelta(days=11),
         "unknown": None,
     }
-    fetched: list[str] = []
-
-    def account_created_at(username: str) -> dt.datetime | None:
-        fetched.append(username)
-        return created[username]
-
-    monkeypatch.setattr(audit_attendees, "account_created_at", account_created_at)
     rows = audit_attendees.build_report(
         list(memberships),
         {"alice", "charlie"},
         now=now,
         members_by_group={**memberships, "unused-group": {"not-a-report-member"}},
+        user_audit_by_username={username: {"created_at": value} for username, value in created.items()},
     )
     london, paris, empty = rows
 
-    assert fetched == ["alice", "bob", "charlie", "unknown"]
     assert london["Attendee group"] == ["meetup-attendee-london"]
     assert london["Members"] == "3"
     assert london["Accounts created in past 1 day(s)"] == "1"
@@ -402,25 +444,18 @@ def test_attendee_report_counts_cumulative_account_age_and_invite_percentage(mon
     assert empty["Forum invite-link members (%)"] == "N/A"
 
 
-def test_attendee_badges_report_counts_awards_per_group(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_attendee_badges_report_counts_awards_per_group() -> None:
     groups = ["meetup-attendee-london", "meetup-attendee-paris", MIGRATED_GROUP_NAME]
     members = {
         "meetup-attendee-london": {"alice", "bob"},
         "meetup-attendee-paris": {"alice"},
         MIGRATED_GROUP_NAME: {"bob"},
     }
-    awards = {"alice": [BADGE_MEETUP_ATTENDEE, BADGE_MEETUP_ATTENDEE], "bob": [BADGE_MEETUP_MIGRATED]}
-    calls: list[str] = []
-
-    def user_awards(username: str) -> list[int]:
-        calls.append(username)
-        return awards[username]
-
-    monkeypatch.setattr(audit_attendees, "user_badge_awards", user_awards)
-
-    rows = audit_attendees.build_badges_report(groups, members_by_group=members)
-
-    assert calls == ["alice", "bob"]
+    user_audit = {
+        "alice": {"attendee_badge_award_count": 2, "migrated_badge_award_count": 0},
+        "bob": {"attendee_badge_award_count": 0, "migrated_badge_award_count": 1},
+    }
+    rows = audit_attendees.build_badges_report(groups, members_by_group=members, user_audit_by_username=user_audit)
     assert rows[0] == {
         "Group": ["meetup-attendee-london"],
         "Members": "2",
@@ -432,9 +467,10 @@ def test_attendee_badges_report_counts_awards_per_group(monkeypatch: pytest.Monk
 
 
 def test_attendee_account_timestamp_parsing() -> None:
-    assert audit_attendees.parse_created_at("2026-10-25T12:00:00Z") == dt.datetime(2026, 10, 25, 12, tzinfo=dt.UTC)
-    assert audit_attendees.parse_created_at("not a timestamp") is None
-    assert audit_attendees.parse_created_at(None) is None
+    assert reporting.parse_utc_timestamp("2026-10-25T12:00:00Z") == dt.datetime(2026, 10, 25, 12, tzinfo=dt.UTC)
+    assert reporting.parse_utc_timestamp("2026-10-25 12:00:00 UTC") == dt.datetime(2026, 10, 25, 12, tzinfo=dt.UTC)
+    assert reporting.parse_utc_timestamp("not a timestamp") is None
+    assert reporting.parse_utc_timestamp(None) is None
 
 
 def _membership_row(group_id: int, group_name: str, user_id: int, username: str) -> dict[str, object]:
@@ -478,26 +514,7 @@ def test_other_group_memberships_excludes_system_and_organiser_groups() -> None:
     assert audit_organisers.other_group_memberships(rows, {1}) == {1: {"community-team"}}
 
 
-def test_organiser_report_uses_query_38_for_2fa_and_review_status(monkeypatch: pytest.MonkeyPatch) -> None:
-    endpoints: list[str] = []
-
-    def get_json(endpoint: str) -> dict[str, object]:
-        endpoints.append(endpoint)
-        return {
-            "user": {
-                "username": "alice",
-                "id": 123,
-                "created_at": "2024-01-01T00:00:00Z",
-                "last_seen_at": None,
-            }
-        }
-
-    monkeypatch.setattr(audit_organisers, "get_json", get_json)
-    monkeypatch.setattr(
-        audit_organisers,
-        "user_badge_awards",
-        lambda _username: [BADGE_MEETUP_SPEAKER, BADGE_MEETUP_ATTENDEE],
-    )
+def test_organiser_report_uses_query_38_and_39_for_report_fields() -> None:
     review = {
         "user_id": 123,
         "username": "alice",
@@ -512,30 +529,35 @@ def test_organiser_report_uses_query_38_for_2fa_and_review_status(monkeypatch: p
         "second_factor_enabled": False,
         "review_reasons": "currently silenced, 2FA not enabled",
     }
+    user_audit = {
+        "alice": {
+            "user_id": 123,
+            "username": "alice",
+            "created_at": dt.datetime(2024, 1, 1, tzinfo=dt.UTC),
+            "last_seen_at": None,
+            "speaker_badge_award_count": 1,
+            "organiser_badge_award_count": 0,
+            "attendee_badge_award_count": 1,
+            "migrated_badge_award_count": 0,
+        }
+    }
 
     organiser_rows, review_rows = audit_organisers.build_report(
-        [_membership_row(1, "meetup-organisers-london", 123, "alice")], [review]
+        [_membership_row(1, "meetup-organisers-london", 123, "alice")], [review], user_audit
     )
 
     assert organiser_rows[0]["2FA"] == reporting.REPORT_ICON_NEGATIVE
     assert organiser_rows[0]["Badges (speaker / organiser / attendee)"] == (
         reporting.REPORT_ICON_POSITIVE + reporting.REPORT_ICON_NEGATIVE + reporting.REPORT_ICON_POSITIVE
     )
-    assert organiser_rows[0]["Account created"] == "2024-01-01T00:00:00Z"
+    assert organiser_rows[0]["Account created"] == "2024-01-01T00:00:00.000Z"
     assert organiser_rows[0]["Last seen"] == "Unknown"
-    assert endpoints == ["u/alice.json"]
     assert review_rows[0]["Currently silenced"] == "Yes"
     assert review_rows[0]["2FA"] == reporting.REPORT_ICON_NEGATIVE
     assert review_rows[0]["Review reasons"] == "currently silenced, 2FA not enabled"
 
 
-def test_organiser_report_preserves_unknown_2fa(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        audit_organisers,
-        "get_json",
-        lambda *_args, **_kwargs: {"user": {"username": "alice", "id": 1}},
-    )
-    monkeypatch.setattr(audit_organisers, "user_badge_awards", lambda _username: [])
+def test_organiser_report_preserves_unknown_2fa() -> None:
     review = {
         "user_id": 1,
         "username": "alice",
@@ -550,21 +572,27 @@ def test_organiser_report_preserves_unknown_2fa(monkeypatch: pytest.MonkeyPatch)
         "second_factor_enabled": None,
         "review_reasons": "2FA unknown",
     }
+    user_audit = {
+        "alice": {
+            "user_id": 1,
+            "username": "alice",
+            "created_at": None,
+            "last_seen_at": None,
+            "speaker_badge_award_count": 0,
+            "organiser_badge_award_count": 0,
+            "attendee_badge_award_count": 0,
+            "migrated_badge_award_count": 0,
+        }
+    }
 
     organiser_rows, review_rows = audit_organisers.build_report(
-        [_membership_row(1, "meetup-organisers-london", 1, "alice")], [review]
+        [_membership_row(1, "meetup-organisers-london", 1, "alice")], [review], user_audit
     )
     assert organiser_rows[0]["2FA"] == "Unknown"
     assert review_rows[0]["2FA"] == "Unknown"
 
 
-def test_organiser_report_uses_positive_icon_for_enabled_2fa(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        audit_organisers,
-        "get_json",
-        lambda *_args, **_kwargs: {"user": {"username": "alice", "id": 1}},
-    )
-    monkeypatch.setattr(audit_organisers, "user_badge_awards", lambda _username: [])
+def test_organiser_report_uses_positive_icon_for_enabled_2fa() -> None:
     review = {
         "user_id": 1,
         "username": "alice",
@@ -579,8 +607,20 @@ def test_organiser_report_uses_positive_icon_for_enabled_2fa(monkeypatch: pytest
         "second_factor_enabled": True,
         "review_reasons": "not activated",
     }
+    user_audit = {
+        "alice": {
+            "user_id": 1,
+            "username": "alice",
+            "created_at": None,
+            "last_seen_at": None,
+            "speaker_badge_award_count": 0,
+            "organiser_badge_award_count": 0,
+            "attendee_badge_award_count": 0,
+            "migrated_badge_award_count": 0,
+        }
+    }
     organiser_rows, _ = audit_organisers.build_report(
-        [_membership_row(1, "meetup-organisers-london", 1, "alice")], [review]
+        [_membership_row(1, "meetup-organisers-london", 1, "alice")], [review], user_audit
     )
     assert organiser_rows[0]["2FA"] == reporting.REPORT_ICON_POSITIVE
 
@@ -622,11 +662,23 @@ def test_generate_all_collects_before_writing_and_uses_shared_timestamp(
         _membership_row(2, "meetup-attendee-london", 1, "alice"),
         _membership_row(3, MIGRATED_GROUP_NAME, 1, "alice"),
     ]
+    user_audit_rows = [
+        {
+            "user_id": 1,
+            "username": "alice",
+            "created_at": "2024-01-01 00:00:00 UTC",
+            "last_seen_at": "2026-10-26 00:00:00 UTC",
+            "speaker_badge_award_count": 1,
+            "organiser_badge_award_count": 0,
+            "attendee_badge_award_count": 0,
+            "migrated_badge_award_count": 0,
+        }
+    ]
     monkeypatch.setattr(generate_all, "list_discourse_groups", lambda: [{"name": "groups"}])
     monkeypatch.setattr(
         generate_all,
         "build_organiser_report",
-        lambda _memberships, _reviews: (
+        lambda _memberships, _reviews, _user_audit: (
             [
                 {
                     "Username": "alice",
@@ -643,7 +695,9 @@ def test_generate_all_collects_before_writing_and_uses_shared_timestamp(
         ),
     )
     monkeypatch.setattr(
-        generate_all, "run_data_explorer_query", lambda query_id, _columns: membership_rows if query_id == 37 else []
+        generate_all,
+        "run_data_explorer_query",
+        lambda query_id, _columns: membership_rows if query_id == 37 else user_audit_rows if query_id == 39 else [],
     )
     monkeypatch.setattr(generate_all, "attendee_group_names", lambda _groups: ["meetup-attendee-london"])
     monkeypatch.setattr(
@@ -734,11 +788,25 @@ def test_generate_all_api_failure_does_not_write_partial_reports(
         _membership_row(1, "meetup-attendee-london", 1, "alice"),
         _membership_row(2, MIGRATED_GROUP_NAME, 1, "alice"),
     ]
+    user_audit_rows = [
+        {
+            "user_id": 1,
+            "username": "alice",
+            "created_at": "2024-01-01 00:00:00 UTC",
+            "last_seen_at": None,
+            "speaker_badge_award_count": 0,
+            "organiser_badge_award_count": 0,
+            "attendee_badge_award_count": 0,
+            "migrated_badge_award_count": 0,
+        }
+    ]
     monkeypatch.setattr(generate_all, "list_discourse_groups", lambda: [{"name": "groups"}])
     monkeypatch.setattr(
-        generate_all, "run_data_explorer_query", lambda query_id, _columns: membership_rows if query_id == 37 else []
+        generate_all,
+        "run_data_explorer_query",
+        lambda query_id, _columns: membership_rows if query_id == 37 else user_audit_rows if query_id == 39 else [],
     )
-    monkeypatch.setattr(generate_all, "build_organiser_report", lambda _memberships, _reviews: ([], []))
+    monkeypatch.setattr(generate_all, "build_organiser_report", lambda _memberships, _reviews, _user_audit: ([], []))
 
     def fail_attendee_report(*_args: object, **_kwargs: object) -> list[dict[str, str]]:
         raise ApiError("simulated attendee API failure")

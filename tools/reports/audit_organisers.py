@@ -5,12 +5,8 @@ from __future__ import annotations
 
 from collections import defaultdict
 from typing import Any
-from urllib.parse import quote
 
 from tools.common.ansible_events_lib import (
-    BADGE_MEETUP_ATTENDEE,
-    BADGE_MEETUP_ORGANIZER,
-    BADGE_MEETUP_SPEAKER,
     ApiError,
     ORGANIZERS_GROUP_RE,
 )
@@ -18,8 +14,7 @@ from tools.common.reporting import (
     REPORT_ICON_NEGATIVE,
     REPORT_ICON_POSITIVE,
     ReportRow,
-    discourse_get_json as get_json,
-    user_badge_awards,
+    format_utc_timestamp,
 )
 
 SYSTEM_GROUPS = {
@@ -60,13 +55,6 @@ MEMBERSHIP_COLUMNS = (
     "group_name",
     "user_id",
     "username",
-    "active",
-    "staged",
-    "suspended_at",
-    "suspended_till",
-    "silenced_till",
-    "is_currently_suspended",
-    "is_currently_silenced",
 )
 REVIEW_COLUMNS = (
     "user_id",
@@ -122,6 +110,7 @@ def other_group_memberships(membership_rows: list[dict[str, Any]], organiser_use
     for row in membership_rows:
         user_id = row.get("user_id")
         group_name = row.get("group_name")
+        # Query 37 excludes automatic groups; keep built-ins hidden if a result includes one anyway.
         if (
             not isinstance(user_id, int)
             or isinstance(user_id, bool)
@@ -158,21 +147,10 @@ def _two_factor_icon(value: Any) -> str:
     return "Unknown"
 
 
-def _profile_fields(username: str, expected_user_id: int) -> dict[str, Any]:
-    """Fetch only the creation and last-seen values absent from queries 37 and 38."""
-    endpoint = f"u/{quote(username, safe='')}.json"
-    data = get_json(endpoint)
-    user = data.get("user")
-    if not isinstance(user, dict) or user.get("username") != username or user.get("id") != expected_user_id:
-        raise ApiError(f"Discourse profile response for {username!r} has invalid identity data")
-    return {
-        "Account created": _as_text(user.get("created_at")),
-        "Last seen": _as_text(user.get("last_seen_at")),
-    }
-
-
 def build_report(
-    membership_rows: list[dict[str, Any]], review_rows: list[dict[str, Any]]
+    membership_rows: list[dict[str, Any]],
+    review_rows: list[dict[str, Any]],
+    user_audit_by_username: dict[str, dict[str, Any]],
 ) -> tuple[list[ReportRow], list[ReportRow]]:
     """Build the organiser roster and the separate status/security review table."""
     organisers = organizer_memberships(membership_rows)
@@ -191,18 +169,24 @@ def build_report(
         # Query 38 returns only users with at least one review flag. An organiser
         # absent from its complete result therefore has 2FA enabled and no flags.
         second_factor = review.get("second_factor_enabled") if review else True
-        profile = _profile_fields(organiser["username"], user_id)
-        badge_ids = set(user_badge_awards(organiser["username"]))
+        audit = user_audit_by_username.get(organiser["username"])
+        if audit is None or audit.get("user_id") != user_id:
+            raise ApiError(f"Meetup user audit data is missing for organiser {organiser['username']!r}")
+        badge_counts = (
+            audit["speaker_badge_award_count"],
+            audit["organiser_badge_award_count"],
+            audit["attendee_badge_award_count"],
+        )
         organiser_rows.append(
             {
                 "Username": organiser["username"],
                 "Organiser groups": sorted(organiser["groups"], key=str.casefold),
                 "2FA": _two_factor_icon(second_factor),
                 "Badges (speaker / organiser / attendee)": "".join(
-                    REPORT_ICON_POSITIVE if badge_id in badge_ids else REPORT_ICON_NEGATIVE
-                    for badge_id in (BADGE_MEETUP_SPEAKER, BADGE_MEETUP_ORGANIZER, BADGE_MEETUP_ATTENDEE)
+                    REPORT_ICON_POSITIVE if count > 0 else REPORT_ICON_NEGATIVE for count in badge_counts
                 ),
-                **profile,
+                "Account created": format_utc_timestamp(audit["created_at"]),
+                "Last seen": format_utc_timestamp(audit["last_seen_at"]),
                 "Other groups": sorted(other_groups.get(user_id, set()), key=str.casefold),
             }
         )

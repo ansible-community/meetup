@@ -33,6 +33,9 @@ from tools.common.reporting import (
     write_private_html,
     MEETUP_GROUP_MEMBERSHIP_QUERY_ID,
     MEETUP_ORGANISER_REVIEW_QUERY_ID,
+    MEETUP_USER_AUDIT_COLUMNS,
+    MEETUP_USER_AUDIT_QUERY_ID,
+    parse_utc_timestamp,
 )
 from tools.meetup_pro.meetup_pro_lib import PRO_NETWORK
 from tools.reports.audit_attendees import (
@@ -46,7 +49,8 @@ from tools.reports.audit_attendees import (
     build_badges_report,
     build_report as build_attendee_report,
     invite_link_redemptions,
-    parse_created_at,
+    user_audit_by_id,
+    user_audit_for_memberships,
 )
 from tools.reports.audit_organisers import (
     FIELDNAMES as ORGANISER_FIELDNAMES,
@@ -562,7 +566,11 @@ def generate_all_reports(output_path: Path | None = None) -> Path:
     groups = list_discourse_groups()
     membership_rows = run_data_explorer_query(MEETUP_GROUP_MEMBERSHIP_QUERY_ID, MEMBERSHIP_COLUMNS)
     organiser_review_rows = run_data_explorer_query(MEETUP_ORGANISER_REVIEW_QUERY_ID, REVIEW_COLUMNS)
-    organiser_rows, organiser_security_rows = build_organiser_report(membership_rows, organiser_review_rows)
+    user_audit_rows = run_data_explorer_query(MEETUP_USER_AUDIT_QUERY_ID, MEETUP_USER_AUDIT_COLUMNS)
+    user_audit_by_username = user_audit_for_memberships(membership_rows, user_audit_by_id(user_audit_rows))
+    organiser_rows, organiser_security_rows = build_organiser_report(
+        membership_rows, organiser_review_rows, user_audit_by_username
+    )
     attendee_group_list = attendee_group_names(groups)
     badge_group_names = list(dict.fromkeys([MIGRATED_GROUP_NAME, *attendee_group_list]))
     members_by_group = group_members_from_rows(membership_rows, badge_group_names)
@@ -570,19 +578,29 @@ def generate_all_reports(output_path: Path | None = None) -> Path:
     invite_users_by_group = invite_report.users_by_group
     invite_rows = invite_report.rows
     migrated_rows = build_attendee_report(
-        [MIGRATED_GROUP_NAME], invite_users_by_group, now=generated_at, members_by_group=members_by_group
+        [MIGRATED_GROUP_NAME],
+        invite_users_by_group,
+        now=generated_at,
+        members_by_group=members_by_group,
+        user_audit_by_username=user_audit_by_username,
     )
     attendee_rows = build_attendee_report(
-        attendee_group_list, invite_users_by_group, now=generated_at, members_by_group=members_by_group
+        attendee_group_list,
+        invite_users_by_group,
+        now=generated_at,
+        members_by_group=members_by_group,
+        user_audit_by_username=user_audit_by_username,
     )
-    badge_rows = build_badges_report(badge_group_names, members_by_group=members_by_group)
+    badge_rows = build_badges_report(
+        badge_group_names, members_by_group=members_by_group, user_audit_by_username=user_audit_by_username
+    )
     merge_badge_counts(attendee_rows, badge_rows)
     merge_badge_counts(migrated_rows, badge_rows)
     meetup_rows = meetup_group_rows(
         meetup_snapshot, attendee_group_list, members_by_group, invite_users_by_group, invite_rows
     )
     snapshot_timestamp = meetup_snapshot["generated_at"]
-    snapshot_time = parse_created_at(snapshot_timestamp)
+    snapshot_time = parse_utc_timestamp(snapshot_timestamp)
     if snapshot_time is None:
         raise ValueError("Meetup Pro group snapshot has an invalid generated_at timestamp")
     snapshot_age_days = (generated_at.astimezone(dt.UTC) - snapshot_time).days

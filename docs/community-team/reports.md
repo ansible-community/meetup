@@ -4,9 +4,9 @@ The combined HTML report provides a point-in-time audit of organiser security an
 
 ## Data Explorer query specifications
 
-This section specifies the result columns and relationships for Forum administrators creating Data Explorer queries used by reporting and provisioning. The column names below are the result contract expected by the tooling; the SQL may use the Forum's actual table and column names. Keep nullable values as `NULL` rather than converting them to empty strings, `false`, or zero, unless a query explicitly defines a count that is zero when no related rows exist. The reports distinguish missing values from negative values.
+This section specifies the result columns and relationships expected by reporting and provisioning. The live query in Forum Data Explorer is the source of truth for query logic; this document records only the result contract and how the tooling uses it. Keep nullable values as `NULL` rather than converting them to empty strings, `false`, or zero, unless a query explicitly defines a count that is zero when no related rows exist. The reports distinguish missing values from negative values.
 
-Query 34 attributes invite redemptions. Reporting now runs query 37 (`meetup_group_membership`) and query 38 (`meetup-organizers`) for membership data and organiser security/status review. The other query specifications below are proposals for future integrations unless stated otherwise. Do not return email addresses or other user profile fields that are not listed here. Query results contain usernames, group memberships, security status, badge status, and invite keys, so restrict execution to authorized Forum administrators and the reporting API identity.
+Query 34 attributes invite redemptions. Reporting now runs query 37 (`meetup_group_membership`), query 38 (`meetup-organizers`), and query 39 (`meetup-user-audit`) for membership, organiser review, profile, and badge data. The remaining query specifications below are proposals for future integrations unless stated otherwise. Do not return email addresses or other user profile fields that are not listed here. Query results contain usernames, group memberships, security status, badge status, and invite keys, so restrict execution to authorized Forum administrators and the reporting API identity.
 
 ### Query 34 — Meetup invite redemption facts
 
@@ -19,7 +19,6 @@ Return one row for each invite redemption by the `gundalow` invite account. This
 | Result field | Why it is needed |
 |---|---|
 | `invitee` | Identifies the person who redeemed the link; used to count unique invitees and compare redemption with current group membership. |
-| `invitee_user_id` | Stable identity for joining a redemption to current memberships if available. Keep `invitee` as well because reports display and currently compare usernames. |
 | `inviter` | The report attributes only links issued by `gundalow`; the code checks this value. |
 | `invite_key` | Joins a redemption to its invite metadata. Never display this key in the HTML report. |
 | `redeemed_at` | UTC redemption time for daily graph and today/week/month counts. |
@@ -30,7 +29,7 @@ Return one row for each invite redemption by the `gundalow` invite account. This
 - Return a row per redemption and invite key; retain multiple redemptions by one invitee where they exist. The report performs its own distinct-person and first-redemption calculations.
 - `invitee`, `inviter`, `invite_key`, and `redeemed_at` must be present. Return timestamps in UTC. Do not substitute the redemption timestamp for a missing account creation timestamp.
 - `account_created_at` may be `NULL`; this produces an unknown account-age classification. Do not default it to the current time.
-- Return `invitee_user_id` when the redemption record can be associated with the Forum user. Keep the username field even when the ID is present.
+- `invitee_user_id` may be returned as an extra field for future stable joins, but the current report does not consume it; keep `invitee` because reports match and display usernames.
 - The current caller requests at most 10,000 rows and errors if the result reports truncation. Ensure the query remains complete as redemptions grow; query creation alone does not remove this caller-side limit.
 
 **How it's used**
@@ -43,7 +42,7 @@ Return one row for each invite redemption by the `gundalow` invite account. This
 
 **Overview (objective)**
 
-Return current memberships for all meetup attendee and migration groups, all meetup organiser groups, and the other non-system groups occupied by users in an organiser group. This replaces repeated per-group member-list requests and supplies the relationships needed by both reports. Keep the group inventory separate so empty groups are represented there; this query returns membership rows only.
+Return current memberships for all meetup attendee and migration groups, all meetup organiser groups, and the other non-automatic groups occupied by users in an organiser group. This replaces repeated per-group member-list requests and supplies the relationships needed by both reports. Keep the group inventory separate so empty groups are represented there; this query returns membership rows only.
 
 **Fields we need (and why)**
 
@@ -52,10 +51,10 @@ Return current memberships for all meetup attendee and migration groups, all mee
 | `group_id` | Stable group identity and a reliable join to the group inventory. |
 | `group_name` | Identifies attendee, migration, organiser, and other groups in report output and filtering. |
 | `user_id` | Stable Forum identity for joining memberships to user audit fields. |
-| `username` | Used in current report output and required by current username-based joins. |
-| `active`, `staged` | Retain account activation and staged-user state so organiser memberships can be reviewed. |
-| `suspended_at`, `suspended_till`, `silenced_till` | Retain moderation state and timestamps for review. Derived current-state flags may be added as described below. |
-| `is_currently_suspended`, `is_currently_silenced` | Boolean current-state flags used to avoid treating an expired suspension or silencing as active. |
+| `username` | Display and invite-redemption matching. Query 39 is joined by stable `user_id`, and Query 38 supplies organiser review state. |
+| `active`, `staged` | Returned as extra fields by the current query; the report does not consume them from Query 37. The organiser review table uses Query 38 for these values. |
+| `suspended_at`, `suspended_till`, `silenced_till` | Returned as extra fields by the current query; the report does not consume them from Query 37. The organiser review table uses Query 38 for these values. |
+| `is_currently_suspended`, `is_currently_silenced` | Returned as extra fields by the current query; the report does not consume them from Query 37. The organiser review table uses Query 38 for these values. |
 
 **Validation/defaults**
 
@@ -63,9 +62,9 @@ Return current memberships for all meetup attendee and migration groups, all mee
 - Include groups whose name starts with `meetup-attendee-`, the exact group `meetup-migrated-attendees`, and groups matching the exact regex `^meetup-organisers-[a-z]+$`. Also include memberships in every non-automatic group for users who belong to an organiser group.
 - Exclude automatic groups from **both** the named meetup groups and the organiser “all other groups” expansion by checking the Forum's `groups.automatic` value. Do not rely only on a hardcoded system-group name list.
 - Membership rows must have non-null group and user IDs, group name, and username. Do not fabricate a membership row for an empty group.
-- The report validates `user_id` and `group_id` and uses `user_id` to deduplicate organiser memberships. Usernames remain the display label and the join key for current invite and badge data.
+- The report requires `group_id`, `group_name`, `user_id`, and `username`; it uses the IDs to deduplicate organiser memberships and join Query 39. Usernames remain display labels and are used to match invite-redemption data.
 - Do not filter users by account or moderation status. Suspended, staged, inactive, and silenced organizer members must remain in the result so they can be reviewed.
-- Return raw `active`, `staged`, `suspended_at`, `suspended_till`, and `silenced_till` values plus `is_currently_suspended` and `is_currently_silenced`, each derived from its corresponding `*_till` being non-null and later than the query time. A non-null `suspended_at` alone can describe a past suspension.
+- The current query also returns raw `active`, `staged`, `suspended_at`, `suspended_till`, and `silenced_till` values plus `is_currently_suspended` and `is_currently_silenced`; these are not required by the report because Query 38 is its organiser review source. If retained, derive the current-state flags from the corresponding `*_till` value being non-null and later than the query time. A non-null `suspended_at` alone can describe a past suspension.
 - `active` is the Forum account activation flag; label it “Activated” or “Not activated” in the review table. It does not, by itself, establish that an account should be removed.
 - Do not assume `users.deleted_at` exists. Confirm it in the Forum's Data Explorer schema before referencing it. A deleted user whose user and group-membership records have been removed cannot be discovered from a current `group_users` membership query; tracking deletions requires a retained prior roster or a separate audit/history source.
 
@@ -77,37 +76,49 @@ Return current memberships for all meetup attendee and migration groups, all mee
 - Its user and group IDs are validated and used to build membership maps. Query 38 supplies the organiser review table's status fields; users are deduplicated by `user_id` there.
 - Query results must be complete. The current query is a full roster with no parameters; verify that Data Explorer does not truncate its output at the current and expected group/member volume.
 
-### Future query — Meetup user audit and badge awards
+### Query 39 — Meetup user profile and badge audit (`meetup-user-audit`)
 
 **Overview (objective)**
 
-This is a possible follow-up query for reducing remaining profile and badge requests. It is not used by the current reporting code: queries 37 and 38 do not return account creation time, last-seen time, or badge counts.
+Return one row per distinct current user in non-automatic meetup attendee, migrated-attendee, and organiser groups. Include the profile dates and badge-award counts required by the combined community report. Query 39 complements Queries 37 and 38: they supply memberships and organiser security/status review, while this query supplies profile dates and badge awards.
+
+**Rationale**
+
+Before Query 39, the report retrieved account creation time once per attendee/migrated user, badge awards once per attendee/migrated user, and profile plus badge data for each organiser. These requests grew with the number of people in the meetup groups. Query 39 now returns the shared user data in one Data Explorer result, keyed by `user_id`, so the report aggregates it against Query 37 memberships without those per-person reads.
+
+Query 38 remains the source for organiser 2FA and review reasons. Do not duplicate its security logic in Query 39; keeping one source of truth avoids different 2FA definitions in different report sections. Query 39 should not return email addresses or other fields that the report does not use.
 
 **Fields we need (and why)**
 
 | Result field | Why it is needed |
 |---|---|
-| `user_id` | Joins the profile and badge data to group memberships. |
-| `username` | Identifies the report row and supports current username-based code. |
-| `second_factor_enabled` | Could populate the organiser table's “2FA” column in a future full user-audit query. The current report derives organiser 2FA from query 38. |
-| `created_at` | Used for organiser account dates and attendee account-age counts. |
-| `last_seen_at` | Used for the organiser table's Last seen column. |
-| `badge_id` and award count, or equivalent per-user badge count fields | Supports the organiser speaker/organiser/attendee badge indicators and the attendee/migrated badge award totals. Relevant badge IDs are speaker `123`, organiser `124`, attendee `127`, and migrated `165`. |
+| `user_id` | Stable join key to Query 37's memberships; prevents username changes or multi-group membership from duplicating user data. |
+| `username` | Display and validation field; confirms the profile row belongs to the expected Forum user. |
+| `created_at` | Drives rolling 1, 2, 3, 4, 5, and 10 day account-creation counts in attendee and migrated-member tables, and the organiser account-created column. |
+| `last_seen_at` | Populates the organiser report's Last seen column. |
+| `speaker_badge_award_count` | Drives the organiser speaker-badge indicator using badge ID `123`. |
+| `organiser_badge_award_count` | Drives the organiser badge indicator using badge ID `124`. |
+| `attendee_badge_award_count` | Drives the organiser attendee-badge indicator and the attendee-group award totals using badge ID `127`. |
+| `migrated_badge_award_count` | Drives the migrated-member badge award totals using badge ID `165`. |
 
 **Validation/defaults**
 
-- Prefer one row per user with one count field per relevant badge. Preserve exact award counts; do not reduce awards to a yes/no value because attendee tables count awards. If using normalized badge rows instead, left-join awards so users without badges remain present and return a documented zero-award representation for them.
-- The user set must be the distinct union of members of attendee groups, the migration group, and organiser groups. Do not multiply profile rows by group count.
-- `user_id` and `username` must be present. `second_factor_enabled` must remain a nullable boolean; do not coalesce `NULL` to `false`.
-- `second_factor_enabled` is the output field contract, not an assumption that the Forum database has a column with that exact name. Match the Forum profile/API meaning: enabled TOTP **or** an enabled security key configured as a second factor. Do not treat any enabled `user_second_factors` row as sufficient: backup-code records alone do not mean 2FA is enabled, and security-key state may be stored separately. Verify the query against profile/API results for users with TOTP, security keys, backup codes only, and no enabled factor.
-- `created_at` and `last_seen_at` may be `NULL`. The report treats missing values as Unknown or excludes missing creation dates from age counts.
-- For a user with no matching badge award, return count `0` for the relevant badge, not `NULL`. Keep badge counts separate by badge ID or named badge field.
-- Do not include email addresses.
+- Return exactly one row per distinct `user_id` in the union of current memberships in non-automatic `meetup-attendee-*`, `meetup-migrated-attendees`, and `meetup-organisers-[a-z]+` groups. Use `groups.automatic = false` and the same organiser regex as Query 37. Do not filter out staged, inactive, suspended, or silenced users.
+- Include users who have no badge awards. Use a left join or equivalent and return `0` for each missing badge count; do not omit those users or return `NULL` for a known zero.
+- Badge counts are counts of award records, not distinct badge IDs per user. Preserve repeatable awards because the attendee and migrated tables display award totals.
+- Aggregate badge awards by user before joining them to group memberships. A user in several groups must still have one profile row, and joins must not multiply badge counts by membership count.
+- `user_id` and `username` must be non-null and unique per result row. Badge counts must be non-negative integers.
+- `created_at` and `last_seen_at` may be `NULL`. Return timestamps consistently in UTC; do not replace a missing value with the current time or another timestamp. The report displays missing profile values as `Unknown` and excludes missing creation dates from account-age counts.
+- Do not return `second_factor_enabled`, suspension, staged, active, or silencing fields in this query. Query 38 already provides the organiser security/status fields used by the report.
+- Do not return email addresses.
+- Return the complete result. The reporting client will request a 10,000-row limit and stop report generation if Data Explorer reports that rows were truncated.
 
 **How it's used**
 
-- If implemented, this could replace `tools.reports.audit_attendees.account_created_at`, `user_badge_awards`, and the remaining organiser profile and badge reads.
-- Until then, account creation time, last-seen time, and badge counts continue to come from profile and badge endpoints. Query 38 supplies organiser 2FA status.
+- `tools.reports.audit_attendees.build_report` uses `created_at` to calculate rolling account-age counts for each Query 37 group membership.
+- `tools.reports.audit_attendees.build_badges_report` sums attendee and migrated badge award counts over each group's Query 37 members.
+- `tools.reports.audit_organisers.build_report` uses `created_at`, `last_seen_at`, and the speaker, organiser, and attendee counts for each organiser account. It continues to get 2FA from Query 38 and renders badge and 2FA indicators with `REPORT_ICON_POSITIVE` and `REPORT_ICON_NEGATIVE`.
+- The report runs Query 39 once, joins its rows to Query 37 by `user_id`, and builds lookup maps for the report sections. Do not issue a profile or badge request for each member.
 
 ### Query 38 — Organisers to review (`meetup-organizers`)
 
@@ -245,7 +256,7 @@ uv run python -m tools.meetup_pro.meetup_list_groups
 
 The exporter writes `tools/data/meetup-groups.json`. The combined report reads that snapshot and shows its collection timestamp beneath the Meetup Pro source-groups heading, alongside the raw Meetup Pro member counts.
 
-The report runs Data Explorer query **37** (`meetup_group_membership`) once for current attendee, migrated, organiser, and organiser-other-group memberships. It runs query **38** (`meetup-organizers`) once for organiser status and security review. Both results are checked for required columns and truncation. The group directory is still read to include attendee groups with zero members. Query 37 and 38 do not include account creation time, last-seen time, or badge awards, so those fields still use the profile and badge endpoints.
+The report runs Data Explorer queries **37** (`meetup_group_membership`), **38** (`meetup-organizers`), and **39** (`meetup-user-audit`) once each. Query 37 supplies current memberships, query 38 supplies organiser security/status review, and query 39 supplies profile dates and badge awards. All three results are checked for required columns and truncation. The group directory is still read to include attendee groups with zero members. These three queries replace the per-group membership requests and per-user profile and badge requests; the invite and group-directory reads remain separate.
 
 The report also uses Data Explorer query **34** to attribute invite redemptions by `invite_key`. The query must return `invitee`, `inviter`, `invite_key`, `redeemed_at`, and `account_created_at`; the report looks up `gundalow`'s pending and expired link records at runtime. The configured Forum API key must be allowed to run the query and read those invite records. The invite table reports link state, expiry, redemptions, remaining uses, configured groups, role-grant flags, and unique redeemers. Invite descriptions link to the corresponding Forum invite URL; the invite key is not shown as text. Unused matching links appear with zero redemptions. Rows without matching pending/expired metadata are called out; this can happen when a link is exhausted because Discourse omits exhausted links from those lists.
 
