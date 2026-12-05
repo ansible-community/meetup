@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import datetime as dt
+from collections.abc import Iterator
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote, urljoin, urlparse
 
@@ -31,6 +33,7 @@ from tools.common.reporting import (
 )
 
 ACCOUNT_AGE_DAYS = (1, 2, 3, 4, 5, 10)
+ACCOUNT_CREATION_WINDOW = dt.timedelta(hours=24)
 INVITE_REDEMPTIONS_QUERY_ID = 34
 INVITE_QUERY_RESULT_LIMIT = 10_000
 
@@ -42,12 +45,45 @@ FIELDNAMES = [
     "Forum invite-link members (%)",
 ]
 
-BADGE_FIELDNAMES = [
-    "Group",
-    "Members",
-    "Meetup attendee badge awards",
-    "Meetup migrated badge awards",
-]
+BADGE_AWARD_FIELDNAMES = ["Meetup attendee badge awards", "Meetup migrated badge awards"]
+BADGE_FIELDNAMES = ["Group", "Members", *BADGE_AWARD_FIELDNAMES]
+
+
+def classify_account_date(redeemed_at: dt.datetime, account_created_at: dt.datetime | None) -> tuple[str, str]:
+    """Return the graph category and diagnostic reason for one account date."""
+    if account_created_at is None:
+        return "unknown", "account_created_at is null or could not be parsed"
+    difference = abs(redeemed_at - account_created_at)
+    if difference <= ACCOUNT_CREATION_WINDOW:
+        return "new", "account_created_at is within 24 hours of redeemed_at"
+    if account_created_at > redeemed_at:
+        return "unknown", "account_created_at is more than 24 hours after redeemed_at"
+    return "existing", "account was created more than 24 hours before redemption"
+
+
+@dataclass(frozen=True)
+class InviteRedemptionEvent:
+    """A matched migration invite redemption with account creation context."""
+
+    invitee: str
+    redeemed_at: dt.datetime
+    account_created_at: dt.datetime | None
+
+
+@dataclass(frozen=True)
+class InviteRedemptionReport:
+    """Invite report data, including optional dated events for the progress graph."""
+
+    users_by_group: dict[str, set[str]]
+    rows: list[ReportRow]
+    events: list[InviteRedemptionEvent]
+    timeline_available: bool
+    timeline_issue: str | None = None
+
+    def __iter__(self) -> Iterator[Any]:
+        """Preserve the original two-value unpacking interface."""
+        yield self.users_by_group
+        yield self.rows
 
 
 def attendee_group_names(groups: list[dict[str, Any]]) -> list[str]:
@@ -143,7 +179,7 @@ def invite_link_redemptions(
     group_names: list[str],
     *,
     now: dt.datetime | None = None,
-) -> tuple[dict[str, set[str]], list[ReportRow]]:
+) -> InviteRedemptionReport:
     """Attribute redemptions and validate gundalow's attendee invite links."""
     report_time = (now or dt.datetime.now(dt.UTC)).astimezone(dt.UTC)
     endpoint = f"admin/plugins/explorer/queries/{INVITE_REDEMPTIONS_QUERY_ID}/run.json"
@@ -173,11 +209,25 @@ def invite_link_redemptions(
         )
 
     indices = {column: columns.index(column) for column in required_columns}
+    timeline_columns = ("redeemed_at", "account_created_at")
+    timeline_available = all(column in columns for column in timeline_columns)
+    timeline_issue = (
+        None
+        if timeline_available
+        else (
+            "The graph and period counts are unavailable. Update Data Explorer query 34 to return "
+            "redeemed_at and account_created_at."
+        )
+    )
+    if timeline_available:
+        indices.update({column: columns.index(column) for column in timeline_columns})
     link_metadata = invite_metadata_by_key()
     wanted_groups = set(group_names)
     users_by_group = {group_name: set() for group_name in group_names}
     users_by_invite: dict[str, set[str]] = {}
+    events: list[InviteRedemptionEvent] = []
     unmatched_invites = 0
+    invalid_redemption_timestamps = 0
     inviter_name = INVITE_API_USERNAME.casefold()
     for row in rows:
         if not isinstance(row, list) or len(row) < len(columns):
@@ -197,9 +247,32 @@ def invite_link_redemptions(
         invite_groups = metadata["groups"]
         for group_name in wanted_groups.intersection(invite_groups):
             users_by_group[group_name].add(invitee.casefold())
+        if timeline_available and MIGRATED_GROUP_NAME in invite_groups:
+            redeemed_at = parse_created_at(row[indices["redeemed_at"]])
+            if redeemed_at is None:
+                invalid_redemption_timestamps += 1
+            else:
+                events.append(
+                    InviteRedemptionEvent(
+                        invitee=invitee,
+                        redeemed_at=redeemed_at,
+                        account_created_at=parse_created_at(row[indices["account_created_at"]]),
+                    )
+                )
 
     if unmatched_invites:
         logger.warning("%d redeemed invite record(s) had no active or expired invite metadata", unmatched_invites)
+        if timeline_available and timeline_issue is None:
+            timeline_issue = (
+                f"{unmatched_invites} redemption row(s) could not be matched to available invite metadata and "
+                "were excluded from the graph and period counts."
+            )
+    if invalid_redemption_timestamps:
+        timeline_available = False
+        timeline_issue = (
+            f"The graph and period counts are unavailable because {invalid_redemption_timestamps} matched "
+            "migration redemption row(s) had a missing or invalid redeemed_at timestamp."
+        )
 
     invite_rows: list[ReportRow] = []
     city_by_slug = {city.slug: city for city in CITIES}
@@ -281,7 +354,7 @@ def invite_link_redemptions(
                 "Unique redemptions": str(unmatched_invites),
             }
         )
-    return users_by_group, invite_rows
+    return InviteRedemptionReport(users_by_group, invite_rows, events, timeline_available, timeline_issue)
 
 
 def parse_created_at(value: Any) -> dt.datetime | None:
@@ -320,6 +393,7 @@ def _account_age_counts(
             unknown += 1
             continue
         if created_at > now:
+            unknown += 1
             continue
         for days, cutoff in cutoffs.items():
             if created_at >= cutoff:
