@@ -407,14 +407,16 @@ Questions? Talk proposals? Need a ride? Reply below — this topic is your space
         discourse_req("PUT", f"posts/{post_id}.json", {"post": {"raw": final_markdown}}, run_as=args.organiser)
 
     logger.info("Adjusting venue capacity to %d...", args.capacity)
-    quotas = pretix_req("GET", f"events/{final_slug}/quotas")
+    quotas = pretix_list_all(f"events/{final_slug}/quotas")
 
-    if quotas and isinstance(quotas, dict) and quotas.get("results"):
-        pretix_req("PATCH", f"events/{final_slug}/quotas/{quotas['results'][0]['id']}", {"size": args.capacity})
+    if quotas:
+        quota_id = quotas[0].get("id")
+        if not isinstance(quota_id, int) or isinstance(quota_id, bool):
+            raise ApiError(f"Pretix returned a quota without a valid ID for event {final_slug!r}")
+        pretix_req("PATCH", f"events/{final_slug}/quotas/{quota_id}", {"size": args.capacity})
     else:
         logger.info("No quota inherited from template. Generating new quota...")
-        items_resp = pretix_req("GET", f"events/{final_slug}/items")
-        items = items_resp.get("results", []) if isinstance(items_resp, dict) else []
+        items = pretix_list_all(f"events/{final_slug}/items")
         if not items:
             logger.info("No items found. Generating standard admission item...")
             item = pretix_req(
@@ -446,16 +448,18 @@ Questions? Talk proposals? Need a ride? Reply below — this topic is your space
 
     if forum_url is not None:
         logger.info("Setting wallet pass back field to forum URL...")
-        items_for_pass = pretix_req("GET", f"events/{final_slug}/items")
-        if items_for_pass and isinstance(items_for_pass, dict):
-            for item in items_for_pass.get("results", []):
-                pretix_req(
-                    "PATCH",
-                    f"events/{final_slug}/items/{item['id']}",
-                    {
-                        "meta_data": {"pretix_passbook_backfield": f"Event details and discussion: {forum_url}"},
-                    },
-                )
+        items_for_pass = pretix_list_all(f"events/{final_slug}/items")
+        for item in items_for_pass:
+            item_id = item.get("id")
+            if not isinstance(item_id, int) or isinstance(item_id, bool):
+                raise ApiError(f"Pretix returned an item without a valid ID for event {final_slug!r}")
+            pretix_req(
+                "PATCH",
+                f"events/{final_slug}/items/{item_id}",
+                {
+                    "meta_data": {"pretix_passbook_backfield": f"Event details and discussion: {forum_url}"},
+                },
+            )
 
     logger.info("Publishing Pretix event...")
     pretix_req("PATCH", f"events/{final_slug}", {"live": True})

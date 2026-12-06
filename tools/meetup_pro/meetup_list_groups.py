@@ -53,6 +53,9 @@ def fetch_all_groups(client: MeetupGraphQLClient) -> list[dict[str, Any]]:
     """
     groups: list[dict[str, Any]] = []
     cursor: str | None = None
+    seen_cursors: set[str] = set()
+    seen_group_ids: set[str] = set()
+    expected_count: int | None = None
 
     while True:
         data = client.graphql(query, {"urlname": PRO_NETWORK, "cursor": cursor})
@@ -62,16 +65,32 @@ def fetch_all_groups(client: MeetupGraphQLClient) -> list[dict[str, Any]]:
         search = network.get("groupsSearch")
         if search is None:
             raise RuntimeError("Meetup did not return a group search result")
+        page_count = search.get("totalCount")
+        edges = search.get("edges")
+        page_info = search.get("pageInfo")
+        if not isinstance(page_count, int) or isinstance(page_count, bool) or page_count < 0:
+            raise RuntimeError("Meetup returned an invalid total group count")
+        if expected_count is not None and page_count != expected_count:
+            raise RuntimeError("Meetup group count changed during pagination; rerun the export")
+        expected_count = page_count
+        if not isinstance(edges, list) or not isinstance(page_info, dict):
+            raise RuntimeError("Meetup returned malformed group pagination data")
 
-        for edge in search.get("edges", []):
+        for edge in edges:
+            if not isinstance(edge, dict):
+                raise RuntimeError("Meetup returned an invalid group edge")
             node = edge.get("node", {})
             if not isinstance(node, dict):
                 raise RuntimeError("Meetup returned a group without a valid group record")
             name = node.get("name")
+            group_id = node.get("id")
             memberships = node.get("memberships")
             member_count = memberships.get("totalCount") if isinstance(memberships, dict) else None
             if not isinstance(name, str) or not name:
                 raise RuntimeError("Meetup returned a group without a valid name")
+            if not isinstance(group_id, str) or not group_id or group_id in seen_group_ids:
+                raise RuntimeError("Meetup returned a missing or repeated group record")
+            seen_group_ids.add(group_id)
             if not isinstance(member_count, int) or isinstance(member_count, bool) or member_count < 0:
                 raise RuntimeError(f"Meetup returned an invalid member count for group {name!r}")
             groups.append(
@@ -86,14 +105,22 @@ def fetch_all_groups(client: MeetupGraphQLClient) -> list[dict[str, Any]]:
                 }
             )
 
-        page_info = search.get("pageInfo", {})
-        if page_info.get("hasNextPage"):
-            cursor = page_info.get("endCursor")
-            if not cursor:
+        has_next_page = page_info.get("hasNextPage")
+        if not isinstance(has_next_page, bool):
+            raise RuntimeError("Meetup returned invalid group page information")
+        if has_next_page:
+            next_cursor = page_info.get("endCursor")
+            if not isinstance(next_cursor, str) or not next_cursor:
                 raise RuntimeError("Meetup indicated another group page but returned no cursor")
+            if next_cursor in seen_cursors:
+                raise RuntimeError("Meetup returned a repeated group cursor")
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
         else:
             break
 
+    if len(groups) != expected_count:
+        raise RuntimeError(f"Meetup returned {len(groups)} of {expected_count} groups")
     if not groups:
         raise RuntimeError(f"No groups were returned for Pro Network '{PRO_NETWORK}'; check network access and name")
 

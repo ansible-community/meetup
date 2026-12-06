@@ -532,49 +532,60 @@ class TestPretixApiContract:
         from tools.common import ansible_events_lib
 
         requests = []
+        responses = iter(
+            [
+                {
+                    "category_list": {
+                        "categories": [
+                            {
+                                "id": 8,
+                                "name": "Events",
+                                "subcategory_list": [
+                                    {"id": 11, "name": "London", "parent_category_id": 8},
+                                ],
+                            }
+                        ]
+                    }
+                },
+                {"category_list": {"categories": []}},
+            ]
+        )
 
         def request(method, endpoint):
             requests.append((method, endpoint))
-            return {
-                "category_list": {
-                    "categories": [
-                        {
-                            "id": 8,
-                            "name": "Events",
-                            "subcategory_list": [
-                                {"id": 11, "name": "London", "parent_category_id": 8},
-                            ],
-                        }
-                    ]
-                }
-            }
+            return next(responses)
 
         monkeypatch.setattr(ansible_events_lib, "discourse_req", request)
 
         assert ansible_events_lib.discourse_city_category_id("London") == 11
-        assert requests == [("GET", "categories.json?include_subcategories=true")]
+        assert requests == [
+            ("GET", "categories.json?include_subcategories=true"),
+            ("GET", "categories.json?include_subcategories=true&page=2"),
+        ]
 
     def test_category_lookup_requires_unique_events_subcategory(self, monkeypatch):
         from tools.common import ansible_events_lib
 
-        monkeypatch.setattr(
-            ansible_events_lib,
-            "discourse_req",
-            lambda *_args: {
-                "category_list": {
-                    "categories": [
-                        {
-                            "id": 8,
-                            "name": "Events",
-                            "subcategory_list": [
-                                {"id": 11, "name": "London", "parent_category_id": 8},
-                                {"id": 12, "name": "London", "parent_category_id": 8},
-                            ],
-                        }
-                    ]
-                }
-            },
+        responses = iter(
+            [
+                {
+                    "category_list": {
+                        "categories": [
+                            {
+                                "id": 8,
+                                "name": "Events",
+                                "subcategory_list": [
+                                    {"id": 11, "name": "London", "parent_category_id": 8},
+                                    {"id": 12, "name": "London", "parent_category_id": 8},
+                                ],
+                            }
+                        ]
+                    }
+                },
+                {"category_list": {"categories": []}},
+            ]
         )
+        monkeypatch.setattr(ansible_events_lib, "discourse_req", lambda *_args: next(responses))
 
         with pytest.raises(ansible_events_lib.ApiError, match="found 2"):
             ansible_events_lib.discourse_city_category_id("London")
@@ -664,6 +675,66 @@ class MockResponse:
 
 
 class TestProvisioningPermissions:
+    def test_world_map_tracking_group_is_staff_only_and_invite_managed(self):
+        from tools.environment.provision_environment import world_map_group_settings
+
+        settings = world_map_group_settings()
+
+        assert settings["name"] == "meetup-worldmap"
+        assert settings["visibility_level"] == 3
+        assert settings["members_visibility_level"] == 3
+        assert settings["public_admission"] is False
+        assert settings["allow_membership_requests"] is False
+        assert settings["automatic_membership_email_domains"] == ""
+
+    def test_world_map_group_is_created_before_city_groups(self, monkeypatch):
+        from tools.environment import provision_environment
+
+        london = next(city for city in provision_environment.CITIES if city.slug == "london")
+        plan = provision_environment.CityForumPlan(city=london)
+        created_groups = []
+        category_calls = iter([[], [{"id": 77}]])
+        monkeypatch.setattr(provision_environment, "ensure_category_group_moderation_enabled", lambda: None)
+        monkeypatch.setattr(provision_environment, "discourse_categories", lambda: next(category_calls))
+        monkeypatch.setattr(provision_environment, "build_city_forum_plans", lambda: [plan])
+        category_matches = iter([[], [{"id": 77}]])
+        monkeypatch.setattr(provision_environment, "city_category_matches", lambda *_args: next(category_matches))
+        monkeypatch.setattr(provision_environment, "ensure_city_category_exists", lambda *_args: False)
+
+        def ensure_group(name, _settings, groups_by_name):
+            created_groups.append(name)
+            group_id = len(created_groups)
+            groups_by_name[name] = {"id": group_id, "name": name}
+            return group_id
+
+        monkeypatch.setattr(provision_environment, "ensure_group_exists", ensure_group)
+        reconciled_groups = []
+
+        def reconcile_group(name, group_id, settings, **kwargs):
+            reconciled_groups.append((name, settings, kwargs))
+
+        monkeypatch.setattr(provision_environment, "reconcile_discourse_group", reconcile_group)
+        monkeypatch.setattr(provision_environment, "reconcile_attendee_invites", lambda: None)
+        monkeypatch.setattr(provision_environment, "reconcile_city_category_access", lambda *_args: None)
+
+        provision_environment.reconcile_discourse_environment({})
+
+        assert created_groups.index(provision_environment.WORLD_MAP_GROUP_NAME) < created_groups.index(
+            london.organiser_group
+        )
+        assert created_groups.index(provision_environment.WORLD_MAP_GROUP_NAME) < created_groups.index(
+            london.attendee_group
+        )
+        reconciled_by_name = {name: (settings, kwargs) for name, settings, kwargs in reconciled_groups}
+        for tracking_name in (provision_environment.WORLD_MAP_GROUP_NAME, provision_environment.MIGRATED_GROUP_NAME):
+            settings, kwargs = reconciled_by_name[tracking_name]
+            assert settings["visibility_level"] == provision_environment.GROUP_VISIBILITY_STAFF_ONLY
+            assert settings["members_visibility_level"] == provision_environment.GROUP_VISIBILITY_STAFF_ONLY
+            assert settings["public_admission"] is False
+            assert settings["allow_membership_requests"] is False
+            assert settings["automatic_membership_email_domains"] == ""
+            assert kwargs["require_no_owners"] is True
+
     def test_attendee_invites_reuse_matches_and_create_only_missing_city(self, monkeypatch):
         from tools.environment import provision_environment
 
@@ -671,13 +742,22 @@ class TestProvisioningPermissions:
         barcelona = next(city for city in provision_environment.CITIES if city.slug == "barcelona")
         monkeypatch.setattr(provision_environment, "CITIES", (london, barcelona))
         requests = []
+        log_messages = []
+
+        def log_detail(message, *args):
+            log_messages.append(message % args)
+
+        monkeypatch.setattr(provision_environment, "log_detail", log_detail)
 
         def request(method, endpoint, payload=None, *, run_as=None):
             requests.append((method, endpoint, payload, run_as))
             if method == "GET":
                 return {
+                    "can_see_invite_details": True,
+                    "counts": {"pending": 2},
                     "invites": [
                         {
+                            "id": 1,
                             "description": f"Join Ansible {london.city}",
                             "groups": [
                                 {"name": london.attendee_group},
@@ -685,10 +765,16 @@ class TestProvisioningPermissions:
                             ],
                         },
                         {
-                            "description": f"Join Ansible {barcelona.city}",
-                            "groups": [{"name": london.attendee_group}],
+                            "id": 2,
+                            "description": (
+                                f"{provision_environment.WORLD_MAP_INVITE_DESCRIPTION_PREFIX}{london.city}"
+                            ),
+                            "groups": [
+                                {"name": london.attendee_group},
+                                {"name": provision_environment.WORLD_MAP_GROUP_NAME},
+                            ],
                         },
-                    ]
+                    ],
                 }
             return {"link": "https://forum.example/invites/barcelona"}
 
@@ -698,22 +784,188 @@ class TestProvisioningPermissions:
 
         assert requests == [
             ("GET", "u/gundalow/invited/pending.json", None, "gundalow"),
-            *[
-                (
-                    "POST",
-                    "invites.json",
-                    {
-                        "skip_email": True,
-                        "description": f"Join Ansible {city.city}",
-                        "group_names": f"{city.attendee_group},{provision_environment.MIGRATED_GROUP_NAME}",
-                        "max_redemptions_allowed": 5_000,
-                        "expires_at": "2030-01-01",
-                    },
-                    "gundalow",
-                )
-                for city in provision_environment.CITIES[1:]
-            ],
+            (
+                "POST",
+                "invites.json",
+                {
+                    "skip_email": True,
+                    "description": f"Join Ansible {barcelona.city}",
+                    "group_names": f"{barcelona.attendee_group},{provision_environment.MIGRATED_GROUP_NAME}",
+                    "max_redemptions_allowed": 5_000,
+                    "expires_at": "2035-05-01",
+                },
+                "gundalow",
+            ),
+            (
+                "POST",
+                "invites.json",
+                {
+                    "skip_email": True,
+                    "description": (f"{provision_environment.WORLD_MAP_INVITE_DESCRIPTION_PREFIX}{barcelona.city}"),
+                    "group_names": f"{barcelona.attendee_group},{provision_environment.WORLD_MAP_GROUP_NAME}",
+                    "max_redemptions_allowed": 5_000,
+                    "expires_at": "2035-05-01",
+                },
+                "gundalow",
+            ),
         ]
+        assert log_messages.count("🟡 Created Meetup Pro invite: https://forum.example/invites/barcelona") == 1
+        assert log_messages.count("🟡 Created World Map invite: https://forum.example/invites/barcelona") == 1
+
+    def test_attendee_invite_title_on_email_invite_fails_before_creation(self, monkeypatch):
+        from tools.environment import provision_environment
+
+        london = next(city for city in provision_environment.CITIES if city.slug == "london")
+        monkeypatch.setattr(provision_environment, "CITIES", (london,))
+        requests = []
+
+        def request(method, endpoint, payload=None, *, run_as=None):
+            requests.append((method, endpoint, payload, run_as))
+            return {
+                "can_see_invite_details": True,
+                "counts": {"pending": 1},
+                "invites": [
+                    {
+                        "id": 1,
+                        "description": f"Join Ansible {london.city}",
+                        "email": "person@example.com",
+                        "groups": [
+                            {"name": london.attendee_group},
+                            {"name": provision_environment.MIGRATED_GROUP_NAME},
+                        ],
+                    }
+                ],
+            }
+
+        monkeypatch.setattr(provision_environment, "discourse_req", request)
+
+        with pytest.raises(provision_environment.ApiError, match="attached to an email or domain invite"):
+            provision_environment.reconcile_attendee_invites()
+
+        assert len(requests) == 1
+
+    def test_invite_expiry_preview_matches_only_valid_registered_links(self, monkeypatch):
+        from tools.environment import update_meetup_invite_expiry
+
+        london = next(city for city in update_meetup_invite_expiry.CITIES if city.slug == "london")
+        monkeypatch.setattr(update_meetup_invite_expiry, "CITIES", (london,))
+        responses = {
+            "pending": {
+                "can_see_invite_details": True,
+                "counts": {"pending": 1},
+                "invites": [
+                    {
+                        "id": 42,
+                        "description": f"Join Ansible {london.city}",
+                        "groups": [
+                            {"name": london.attendee_group},
+                            {"name": update_meetup_invite_expiry.MIGRATED_GROUP_NAME},
+                        ],
+                        "grants_admin": False,
+                        "grants_moderator": False,
+                        "expires_at": "2030-01-02T00:00:00Z",
+                    }
+                ],
+            },
+            "expired": {"can_see_invite_details": True, "counts": {"expired": 0}, "invites": []},
+        }
+        monkeypatch.setattr(
+            update_meetup_invite_expiry,
+            "discourse_get_json",
+            lambda endpoint, **_kwargs: responses["expired" if "/expired.json" in endpoint else "pending"],
+        )
+
+        invites = update_meetup_invite_expiry.matching_invites()
+
+        assert len(invites) == 1
+        assert invites[0].invite_id == 42
+        assert invites[0].description == f"Join Ansible {london.city}"
+        assert invites[0].current_expiry == "2030-01-02"
+
+    def test_invite_expiry_update_verifies_response_and_uses_requested_date(self, monkeypatch):
+        from tools.environment import update_meetup_invite_expiry
+
+        invite = update_meetup_invite_expiry.InviteExpiryTarget(
+            invite_id=42,
+            description="Join Ansible London",
+            status="pending",
+            current_expiry="2030-01-02",
+        )
+        requests = []
+
+        def request(method, endpoint, payload, *, run_as):
+            requests.append((method, endpoint, payload, run_as))
+            return {"id": 42, "description": invite.description, "expires_at": "2035-05-01T00:00:00Z"}
+
+        monkeypatch.setattr(update_meetup_invite_expiry, "discourse_req", request)
+
+        update_meetup_invite_expiry.update_invite_expiry(invite)
+
+        assert requests == [("PUT", "invites/42.json", {"expires_at": "2035-05-01"}, "gundalow")]
+
+    def test_world_map_invite_conflicts_fail_before_duplicate_creation(self, monkeypatch):
+        from tools.environment import provision_environment
+
+        london = next(city for city in provision_environment.CITIES if city.slug == "london")
+        monkeypatch.setattr(provision_environment, "CITIES", (london,))
+        requests = []
+
+        def request(method, endpoint, payload=None, *, run_as=None):
+            requests.append((method, endpoint, payload, run_as))
+            if method == "GET":
+                return {
+                    "can_see_invite_details": True,
+                    "counts": {"pending": 1},
+                    "invites": [
+                        {
+                            "id": 1,
+                            "description": (
+                                f"{provision_environment.WORLD_MAP_INVITE_DESCRIPTION_PREFIX}{london.city}"
+                            ),
+                            "groups": [{"name": london.attendee_group}],
+                        }
+                    ],
+                }
+            raise AssertionError("A conflicting World Map invite must not trigger duplicate creation")
+
+        monkeypatch.setattr(provision_environment, "discourse_req", request)
+
+        with pytest.raises(provision_environment.ApiError, match="unexpected or duplicate group settings"):
+            provision_environment.reconcile_attendee_invites()
+
+        assert len(requests) == 1
+
+    def test_meetup_pro_invite_with_extra_group_fails_before_creation(self, monkeypatch):
+        from tools.environment import provision_environment
+
+        london = next(city for city in provision_environment.CITIES if city.slug == "london")
+        monkeypatch.setattr(provision_environment, "CITIES", (london,))
+        requests = []
+
+        def request(method, endpoint, payload=None, *, run_as=None):
+            requests.append((method, endpoint, payload, run_as))
+            return {
+                "can_see_invite_details": True,
+                "counts": {"pending": 1},
+                "invites": [
+                    {
+                        "id": 1,
+                        "description": f"Join Ansible {london.city}",
+                        "groups": [
+                            {"name": london.attendee_group},
+                            {"name": provision_environment.MIGRATED_GROUP_NAME},
+                            {"name": "unexpected-group"},
+                        ],
+                    }
+                ],
+            }
+
+        monkeypatch.setattr(provision_environment, "discourse_req", request)
+
+        with pytest.raises(provision_environment.ApiError, match="unexpected or duplicate group settings"):
+            provision_environment.reconcile_attendee_invites()
+
+        assert requests == [("GET", "u/gundalow/invited/pending.json", None, "gundalow")]
 
     def test_attendee_invites_fail_on_malformed_pending_response_before_creation(self, monkeypatch):
         from tools.environment import provision_environment
@@ -722,7 +974,11 @@ class TestProvisioningPermissions:
 
         def request(method, endpoint, payload=None, *, run_as=None):
             requests.append((method, endpoint, payload, run_as))
-            return {"invites": [{"description": "Join Ansible London", "groups": "not-a-list"}]}
+            return {
+                "can_see_invite_details": True,
+                "counts": {"pending": 1},
+                "invites": [{"description": "Join Ansible London", "groups": "not-a-list"}],
+            }
 
         monkeypatch.setattr(provision_environment, "discourse_req", request)
 

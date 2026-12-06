@@ -508,14 +508,34 @@ class SetupChecker:
             return
         try:
             groups = []
+            seen_group_names: set[str] = set()
+            expected_group_total: int | None = None
             page = 0
             while True:
                 response = discourse_req("GET", f"groups.json?page={page}")
                 batch = response.get("groups")
-                if not isinstance(batch, list):
+                if not isinstance(batch, list) or any(not isinstance(group, dict) for group in batch):
                     raise ApiError("invalid group listing")
-                groups.extend(group for group in batch if isinstance(group, dict))
+                total = response.get("total_rows_groups")
+                if total is not None:
+                    if not isinstance(total, int) or isinstance(total, bool) or total < 0:
+                        raise ApiError("invalid group listing total")
+                    if expected_group_total is not None and total != expected_group_total:
+                        raise ApiError("group count changed during pagination")
+                    expected_group_total = total
+                for group in batch:
+                    name = group.get("name")
+                    if not isinstance(name, str) or name.casefold() in seen_group_names:
+                        raise ApiError("invalid or overlapping group listing pages")
+                    seen_group_names.add(name.casefold())
+                    groups.append(group)
                 if not batch:
+                    if expected_group_total is not None and len(groups) != expected_group_total:
+                        raise ApiError("incomplete group listing")
+                    break
+                if expected_group_total is not None and len(groups) >= expected_group_total:
+                    if len(groups) != expected_group_total:
+                        raise ApiError("incomplete group listing")
                     break
                 page += 1
             self.forum_groups = groups

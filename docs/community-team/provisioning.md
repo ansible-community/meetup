@@ -24,10 +24,28 @@ Use this procedure when installing or reconciling the shared Forum and Pretix se
    ```console
    uv run python -m tools.environment.provision_environment --pretix --forum
    ```
-5. Review output and verify the Forum groups, city invite links, and categories, plus Pretix teams/template before creating events.
+5. Review output and verify the Forum groups, both city invite links, and categories, plus Pretix teams/template before creating events.
 6. Record and resolve any reported API errors; do not announce an event until the environment is reconciled.
 
-Provisioning reconciles named groups, invite links, and permissions. City invite links add new users to the matching `meetup-attendee-{slug}` group, allow up to 5,000 redemptions, and expire on 2030-01-01. Review the specification before changing access behavior.
+Provisioning reconciles named groups, invite links, and permissions. Meetup Pro migration links add users to exactly the matching `meetup-attendee-{slug}` group and `meetup-migrated-attendees`. World Map links add users to exactly the city attendee group and the staff-only `meetup-worldmap` tracking group. Each type has a distinct description and invite URL so reports can attribute redemptions by source. Both tracking groups are staff-only, have staff-only member lists, have no public admission, membership requests, automatic email-domain membership, or group owners, and receive membership through their invite links. Links allow up to 5,000 redemptions and expire on 2035-05-01. Review the specification before changing access behavior.
+
+| Invite source | Invite description/title | Groups added on redemption |
+|---|---|---|
+| Meetup Pro message | `Join Ansible {city display name}` | `meetup-attendee-{slug}` and `meetup-migrated-attendees` |
+| World Map | `World Map invite: {city display name}` | `meetup-attendee-{slug}` and `meetup-worldmap` |
+
+City attendee groups and both source-tracking groups have group visibility and member-list visibility set to staff-only (level 3). The tracking groups also disable public admission, membership requests, automatic email-domain membership, and group owners. The invite links grant group membership only; they do not grant moderator or administrator privileges. The attendee groups do not receive category permissions; city event-category access is granted to that city's organiser group separately.
+
+Invite reconciliation reads every pending-invite page before creating links, and serializes runs from the same checkout. Reuse requires an exact group grant set for either source. If it reports duplicate descriptions or conflicting group settings, stop and resolve those invites in Forum before rerunning; it will not create another link or invalidate existing links automatically. Avoid running provisioning concurrently from separate checkouts.
+
+To update existing Meetup Pro and World Map invite links owned by `gundalow` to the current expiry date, first preview exact registered-city title matches, then apply the update explicitly:
+
+```console
+uv run python -m tools.environment.update_meetup_invite_expiry
+uv run python -m tools.environment.update_meetup_invite_expiry --apply
+```
+
+The preview is the default. The updater includes pending and expired reusable links, validates their exact group grants, and changes only `expires_at`. Extending an expired link can make it redeemable again if it was not separately invalidated. Exhausted links are not returned by Discourse's pending/expired invite lists and cannot be updated by this script.
 
 The provisioner sets `require_2fa=false` on the Pretix staff and city organiser teams. Pretix-managed 2FA is not required; privileged SSO logins are protected by Forum 2FA through DiscourseConnect.
 

@@ -226,8 +226,12 @@ Pass `--pretix`, `--forum`, or both to select the reconciliation phases. At leas
 8. Fetch the paginated Discourse group directory, retaining only groups whose name contains `meetup` (case-insensitive). Before any mutations, fail if a name in the `meetup-organisers` namespace does not match `^meetup-organisers-[a-z]+$`.
 9. Reconcile organiser group `meetup-organisers-{slug}` by exact name; set group and member-list visibility level 4 (group owners only), disable public admission and membership requests, clear automatic email-domain membership and group owners, and update its description. Forum admins manage membership.
 10. Reconcile attendee group `meetup-attendee-{slug}` by exact name; force group and member-list visibility level 3 (staff only).
-11. Reconcile the migration tracking group `meetup-migrated-attendees` with staff-only visibility (level 3).
-12. Fetch `u/gundalow/invited/pending.json` once as `gundalow`. For each city, reuse a pending invite only when its description is `Join Ansible {city display name}` and its groups include both `meetup-attendee-{slug}` and `meetup-migrated-attendees`. Create missing links with email delivery disabled, both groups, a 5,000-redemption limit, and `expires_at` set to `2030-01-01`. Invalid response data stops invite creation.
+11. Reconcile the migration tracking group `meetup-migrated-attendees` and World Map tracking group `meetup-worldmap` with staff-only group and member-list visibility (level 3), public admission and membership requests disabled, automatic email-domain membership cleared, and no group owners. These groups record source membership and receive members only through their invite links.
+12. Fetch every page of `u/gundalow/invited/pending.json` as `gundalow`, requiring `can_see_invite_details: true` and using the returned pending count with `offset` pagination. Do not create or reconcile invites from an inaccessible, incomplete, or partial page. Keep two city invite types separate:
+    - Meetup Pro migration links use description `Join Ansible {city display name}` and exactly the groups `meetup-attendee-{slug}` and `meetup-migrated-attendees`.
+    - World Map links use description `World Map invite: {city display name}` and exactly the groups `meetup-attendee-{slug}` and `meetup-worldmap`. Keep the source marker at the beginning of the description so it cannot be mistaken for the Meetup Pro name.
+
+   Validate all registered-city descriptions before creating anything. Reuse an existing invite only when its description and complete group set match exactly; fail before creating links if multiple pending invites have the same description or a pending invite has conflicting group settings. Create only descriptions with no pending invite, with email delivery disabled, a 5,000-redemption limit, and `expires_at` set to `2035-05-01`. Serialize invite provisioning runs from the same checkout. Invalid, inaccessible, incomplete, or changing pagination data stops invite creation. Both invite types add the city attendee group, but only Meetup Pro links add membership to the migrated tracking group.
 
 **Phase 5: Discourse Subcategories and Access**
 
@@ -430,8 +434,9 @@ Same typed contract as Pretix. Duplicate creation errors are not swallowed; prov
 | `POST` | `admin/groups.json` | Create Discourse group |
 | `POST` | `categories.json` | Create regional subcategory |
 | `PUT` | `t/{id}/make_unlisted.json` | Unlist the auto-created About topic after category creation |
-| `GET` | `u/gundalow/invited/pending.json` | List pending invites for reconciliation |
-| `POST` | `invites.json` | Create city attendee invite link |
+| `GET` | `u/gundalow/invited/pending.json` | List pending migration and World Map invites for reconciliation |
+| `POST` | `invites.json` | Create a source-specific city attendee invite link |
+| `PUT` | `invites/{id}.json` | Update the expiry of an owned migration or World Map invite during the one-time expiry update |
 | `GET` | `u/gundalow/invited/{pending,expired}.json` | Inventory invites for one-time archived-city cleanup |
 | `DELETE` | `invites/{id}.json` | Remove an exact archived-city invite during one-time cleanup |
 | `DELETE` | `admin/groups/{id}.json` | Remove an exact archived-city attendee or organiser group |

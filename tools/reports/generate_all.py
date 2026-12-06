@@ -15,6 +15,7 @@ from tools.common.cities import CITIES, MEETUP_PRO_NON_CITY_GROUPS, normalize_ci
 from tools.common.ansible_events_lib import (
     ATTENDEE_GROUP_PREFIX,
     MIGRATED_GROUP_NAME,
+    WORLD_MAP_GROUP_NAME,
     ORGANIZERS_GROUP_RE,
     logger,
     pre_flight_checks,
@@ -41,13 +42,15 @@ from tools.meetup_pro.meetup_pro_lib import PRO_NETWORK
 from tools.reports.audit_attendees import (
     BADGE_AWARD_FIELDNAMES,
     FIELDNAMES as ATTENDEE_FIELDNAMES,
-    classify_account_date,
-)
-from tools.reports.audit_attendees import (
     InviteRedemptionEvent,
+    MEETUP_PRO_INVITE_SOURCE,
+    WORLD_MAP_GROUP_FIELDNAMES,
+    WORLD_MAP_INVITE_SOURCE,
+    classify_account_date,
     attendee_group_names,
     build_badges_report,
     build_report as build_attendee_report,
+    build_world_map_group_report,
     invite_link_redemptions,
     user_audit_by_id,
     user_audit_for_memberships,
@@ -68,9 +71,11 @@ MEETUP_GROUP_FIELDNAMES = [
     "Members",
     "Forum attendee group",
     "Forum group members",
-    "Current members who redeemed city link",
+    "Current members who redeemed Meetup Pro city link",
+    "Current members who redeemed World Map city link",
 ]
 INVITE_FIELDNAMES = [
+    "Source",
     "Invite",
     "Created (UTC)",
     "Expires (UTC)",
@@ -82,10 +87,26 @@ INVITE_FIELDNAMES = [
     "Unique redemptions",
 ]
 COMBINED_ATTENDEE_FIELDNAMES = [*ATTENDEE_FIELDNAMES, *BADGE_AWARD_FIELDNAMES]
-GRAPH_SERIES = (
-    ("new", "New account", "series-new"),
-    ("existing", "Existing account", "series-existing"),
-    ("unknown", "Account date unavailable", "series-unknown"),
+GRAPH_SOURCES = (
+    ("meetup_pro", MEETUP_PRO_INVITE_SOURCE, "meetup-pro"),
+    ("world_map", WORLD_MAP_INVITE_SOURCE, "world-map"),
+)
+GRAPH_ACCOUNT_AGES = (
+    ("new", "New account", "new"),
+    ("existing", "Existing account", "existing"),
+    ("unknown", "Account date unavailable", "unknown"),
+)
+GRAPH_SERIES = tuple(
+    (
+        f"{source_key}-{age_key}",
+        f"{source_label} · {age_label}",
+        f"series-{source_css}-{age_css}",
+        source_key,
+        age_key,
+        age_label,
+    )
+    for source_key, source_label, source_css in GRAPH_SOURCES
+    for age_key, age_label, age_css in GRAPH_ACCOUNT_AGES
 )
 
 
@@ -129,16 +150,21 @@ def _city_attendee_coverage(attendee_rows: list[ReportRow]) -> tuple[int, int]:
     return len(groups_with_members), len(CITIES)
 
 
-def _unique_migration_events(events: list[InviteRedemptionEvent]) -> list[InviteRedemptionEvent]:
-    """Keep the first matched migration invite redemption for each account."""
+def _unique_source_events(events: list[InviteRedemptionEvent], source: str) -> list[InviteRedemptionEvent]:
+    """Keep each account's first matched invite redemption for one source."""
     first_by_invitee: dict[str, InviteRedemptionEvent] = {}
-    for event in sorted(events, key=lambda item: item.redeemed_at):
+    for event in sorted((event for event in events if event.source == source), key=lambda item: item.redeemed_at):
         first_by_invitee.setdefault(event.invitee.casefold(), event)
     return sorted(first_by_invitee.values(), key=lambda item: item.redeemed_at)
 
 
+def _unique_migration_events(events: list[InviteRedemptionEvent]) -> list[InviteRedemptionEvent]:
+    """Keep the first matched Meetup Pro migration invite redemption for each account."""
+    return _unique_source_events(events, MEETUP_PRO_INVITE_SOURCE)
+
+
 def _period_member_counts(events: list[InviteRedemptionEvent], *, generated_at: dt.datetime) -> dict[str, int]:
-    """Count unique invitees in current UTC day, Monday-based week, and month."""
+    """Count unique Meetup Pro migration invitees in current UTC periods."""
     report_date = generated_at.astimezone(dt.UTC).date()
     starts = {
         "today": report_date,
@@ -151,37 +177,46 @@ def _period_member_counts(events: list[InviteRedemptionEvent], *, generated_at: 
     }
 
 
-def _daily_event_data(events: list[InviteRedemptionEvent], *, generated_at: dt.datetime) -> list[dict[str, int | str]]:
-    """Aggregate first invite redemptions by UTC day and account age at redemption."""
+def _daily_event_data(events: list[InviteRedemptionEvent], *, generated_at: dt.datetime) -> list[dict[str, Any]]:
+    """Aggregate first source-specific invite redemptions by UTC day and account age."""
     report_date = generated_at.astimezone(dt.UTC).date()
-    by_day: dict[dt.date, dict[str, int]] = {}
-    for event in _unique_migration_events(events):
-        day = event.redeemed_at.date()
-        if day > report_date:
-            continue
-        counts = by_day.setdefault(day, {"new": 0, "existing": 0, "unknown": 0})
-        category, _reason = classify_account_date(event.redeemed_at, event.account_created_at)
-        counts[category] += 1
+    by_day: dict[dt.date, dict[str, dict[str, int]]] = {}
+    for source_key, source_label, _source_css in GRAPH_SOURCES:
+        for event in _unique_source_events(events, source_label):
+            day = event.redeemed_at.date()
+            if day > report_date:
+                continue
+            source_counts = by_day.setdefault(day, {}).setdefault(source_key, {"new": 0, "existing": 0, "unknown": 0})
+            category, _reason = classify_account_date(event.redeemed_at, event.account_created_at)
+            source_counts[category] += 1
     return [{"date": day.isoformat(), **by_day[day]} for day in sorted(by_day)]
 
 
-def daily_graph_html(daily_data: list[dict[str, int | str]], *, end_date: dt.date) -> str:
-    """Render the interactive daily stacked chart and its keyboard-accessible controls."""
+def daily_graph_html(daily_data: list[dict[str, Any]], *, end_date: dt.date) -> str:
+    """Render the interactive source comparison chart and keyboard-accessible controls."""
     json_data = json.dumps(daily_data, separators=(",", ":")).replace("<", "\\u003c")
     series_data = json.dumps(
-        [{"key": key, "label": label, "css": css} for key, label, css in GRAPH_SERIES],
+        [
+            {"key": key, "label": label, "css": css, "source": source, "category": category, "age": age}
+            for key, label, css, source, category, age in GRAPH_SERIES
+        ],
+        separators=(",", ":"),
+    ).replace("<", "\\u003c")
+    sources_data = json.dumps(
+        [{"key": key, "label": label} for key, label, _css in GRAPH_SOURCES],
         separators=(",", ":"),
     ).replace("<", "\\u003c")
     legend_items = "".join(
         f'<li><button type="button" class="legend-toggle" data-series="{key}" aria-pressed="true">'
         f'<span class="legend-swatch {css}" aria-hidden="true"></span>{html.escape(label)}</button></li>'
-        for key, label, css in GRAPH_SERIES
+        for key, label, css, _source, _category, _age in GRAPH_SERIES
     )
     return (
         '<div class="graph-controls">'
-        '<p class="graph-note">Distinct people are assigned to their first matched migration invite redemption. '
-        "A new account was created within 24 hours of redemption. "
-        "The red line shows cumulative distinct invite redeemers.</p>"
+        '<p class="graph-note">Each day has two stacked bars: Meetup Pro on the left and World Map on the right. '
+        "Meetup Pro segments are solid; World Map segments are diagonally hatched. Colors show account age. "
+        "People can appear in both source bars. "
+        "The red line shows cumulative distinct Meetup Pro migration redeemers.</p>"
         '<label for="migration-range">Show'
         '<select id="migration-range" aria-label="Choose graph date range">'
         '<option value="30">Last 30 days</option>'
@@ -190,11 +225,12 @@ def daily_graph_html(daily_data: list[dict[str, int | str]], *, end_date: dt.dat
         '<option value="all">All available</option>'
         "</select></label></div>"
         '<div class="chart-scroller"><svg id="migration-daily-chart" class="daily-chart" '
-        'role="img" aria-label="Daily stacked bars and cumulative line of migration invite redeemers"></svg></div>'
+        'role="img" aria-label="Daily side-by-side stacked bars by invite source and cumulative '
+        'Meetup Pro migration redeemers"></svg></div>'
         f'<ul class="graph-legend" aria-label="Graph series visibility">{legend_items}'
         '<li><button type="button" class="legend-toggle" data-series="cumulative" aria-pressed="true">'
         '<span class="legend-swatch series-cumulative" aria-hidden="true"></span>'
-        "Cumulative invite redeemers</button></li>"
+        "Cumulative Meetup Pro migration redeemers</button></li>"
         "</ul>"
         '<div id="migration-chart-tooltip" class="chart-tooltip" role="tooltip" aria-live="polite" hidden></div>'
         '<p id="migration-chart-empty" class="graph-note" hidden>No invite redeemers in this range.</p>'
@@ -210,6 +246,7 @@ def daily_graph_html(daily_data: list[dict[str, int | str]], *, end_date: dt.dat
         "  if (!select || !svg || !empty || !source || !tooltip) return;\n"
         "  const rows = JSON.parse(source.textContent);\n"
         f"  const series = {series_data};\n"
+        f"  const sources = {sources_data};\n"
         "  const visible = new Set(series.map((item) => item.key));\n"
         "  let cumulativeVisible = true;\n"
         '  const svgNS = "http://www.w3.org/2000/svg";\n'
@@ -225,19 +262,23 @@ def daily_graph_html(daily_data: list[dict[str, int | str]], *, end_date: dt.dat
         '      day: "numeric", month: "long", year: "numeric", timeZone: "UTC"\n'
         '    }).format(new Date(date + "T00:00:00Z"));\n'
         "    tooltip.append(heading);\n"
-        "    series.forEach((item) => {\n"
-        '      const line = document.createElement("div");\n'
-        '      const swatch = document.createElement("span");\n'
-        "      swatch.className = `legend-swatch ${item.css}`;\n"
-        '      const value = document.createElement("span");\n'
-        "      value.textContent = `${item.label}: ${row[item.key] || 0}`;\n"
-        "      line.append(swatch, value); tooltip.append(line);\n"
+        "    sources.forEach((sourceItem) => {\n"
+        '      const sourceHeading = document.createElement("strong");\n'
+        "      sourceHeading.textContent = sourceItem.label; tooltip.append(sourceHeading);\n"
+        "      series.filter((item) => item.source === sourceItem.key).forEach((item) => {\n"
+        '        const line = document.createElement("div");\n'
+        '        const swatch = document.createElement("span");\n'
+        "        swatch.className = `legend-swatch ${item.css}`;\n"
+        '        const value = document.createElement("span");\n'
+        "        value.textContent = `${item.age}: ${(row[sourceItem.key] || {})[item.category] || 0}`;\n"
+        "        line.append(swatch, value); tooltip.append(line);\n"
+        "      });\n"
         "    });\n"
         '    const totalLine = document.createElement("div");\n'
         '    const totalSwatch = document.createElement("span");\n'
         '    totalSwatch.className = "legend-swatch series-cumulative";\n'
         '    const totalValue = document.createElement("span");\n'
-        "    totalValue.textContent = `Cumulative invite redeemers: ${row.cumulative || 0}`;\n"
+        "    totalValue.textContent = `Cumulative Meetup Pro migration redeemers: ${row.cumulative || 0}`;\n"
         "    totalLine.append(totalSwatch, totalValue); tooltip.append(totalLine);\n"
         "    tooltip.hidden = false;\n"
         "    const bounds = tooltip.getBoundingClientRect();\n"
@@ -258,15 +299,21 @@ def daily_graph_html(daily_data: list[dict[str, int | str]], *, end_date: dt.dat
         "    for (let day = new Date(start); day <= end; day.setUTCDate(day.getUTCDate() + 1)) {\n"
         "      dates.push(day.toISOString().slice(0, 10));\n"
         "    }\n"
-        "    let cumulative = rows.reduce((sum, row) => sum + (row.date < dates[0]\n"
-        "      ? row.new + row.existing + row.unknown : 0), 0);\n"
+        "    const emptyCounts = { new: 0, existing: 0, unknown: 0 };\n"
+        "    const sourceCounts = (row, key) => row[key] || emptyCounts;\n"
+        "    let cumulative = rows.reduce((sum, row) => {\n"
+        "      const counts = sourceCounts(row, 'meetup_pro');\n"
+        "      return sum + (row.date < dates[0] ? counts.new + counts.existing + counts.unknown : 0);\n"
+        "    }, 0);\n"
         "    const values = dates.map((date) => {\n"
-        "      const row = byDate.get(date) || { new: 0, existing: 0, unknown: 0 };\n"
-        "      cumulative += row.new + row.existing + row.unknown;\n"
+        "      const row = byDate.get(date) || {};\n"
+        "      const migration = sourceCounts(row, 'meetup_pro');\n"
+        "      cumulative += migration.new + migration.existing + migration.unknown;\n"
         "      return { ...row, cumulative };\n"
         "    });\n"
-        "    const max = Math.max(1, ...values.map((row) => series.reduce(\n"
-        "      (sum, item) => sum + (visible.has(item.key) ? row[item.key] || 0 : 0), 0)));\n"
+        "    const max = Math.max(1, ...values.flatMap((row) => sources.map((sourceItem) =>\n"
+        "      series.reduce((sum, item) => sum + (item.source === sourceItem.key && visible.has(item.key)\n"
+        "        ? sourceCounts(row, sourceItem.key)[item.category] || 0 : 0), 0))));\n"
         "    const cumulativeMax = Math.max(1, ...values.map((row) => row.cumulative));\n"
         "    const width = Math.max(svg.parentElement.clientWidth || 760, dates.length * 16, 760);\n"
         "    const height = 300, left = 42, right = 64, top = 20, bottom = 40;\n"
@@ -274,6 +321,13 @@ def daily_graph_html(daily_data: list[dict[str, int | str]], *, end_date: dt.dat
         "    const plotWidth = width - left - right, slot = plotWidth / dates.length;\n"
         '    svg.setAttribute("viewBox", `0 0 ${width} ${height}`);\n'
         '    svg.setAttribute("width", width); svg.setAttribute("height", height);\n'
+        '    const defs = add("defs", {});\n'
+        "    series.filter((item) => item.source === 'world_map').forEach((item) => {\n"
+        '      const pattern = add("pattern", { id: `world-map-${item.category}`, width: 6, height: 6,\n'
+        '        patternUnits: "userSpaceOnUse" }, defs);\n'
+        '      add("rect", { width: 6, height: 6, class: `series-meetup-pro-${item.category}` }, pattern);\n'
+        '      add("path", { d: "M-1,1 l2,-2 M0,6 l6,-6 M5,7 l2,-2", class: "world-map-hatch" }, pattern);\n'
+        "    });\n"
         "    const ticks = Math.min(4, max);\n"
         "    for (let tick = 0; tick <= ticks; tick += 1) {\n"
         "      const value = Math.round(max * tick / ticks), y = top + plotHeight - (value / max) * plotHeight;\n"
@@ -283,21 +337,27 @@ def daily_graph_html(daily_data: list[dict[str, int | str]], *, end_date: dt.dat
         "    }\n"
         "    const labelStep = dates.length <= 31 ? 5 : dates.length <= 92 ? 14 : 30;\n"
         "    values.forEach((row, index) => {\n"
-        "      const x = left + index * slot + slot * 0.2, barWidth = Math.max(2, slot * 0.6);\n"
-        "      const total = series.reduce((sum, item) => sum + (row[item.key] || 0), 0);\n"
-        "      const description = `${dates[index]}: ${total} joined; `\n"
-        "        + `${row.new} new accounts, ${row.existing} existing accounts, ${row.unknown} unavailable`;\n"
+        "      const description = `${dates[index]}: ` + sources.map((sourceItem) => {\n"
+        "        const counts = sourceCounts(row, sourceItem.key);\n"
+        "        const total = counts.new + counts.existing + counts.unknown;\n"
+        "        return `${sourceItem.label} ${total} (${counts.new} new, ${counts.existing} existing, `\n"
+        "          + `${counts.unknown} unavailable)`;\n"
+        "      }).join('; ');\n"
         '      const group = add("g", { tabindex: 0, role: "img", "aria-label": description });\n'
         '      const title = add("title", {}, group); title.textContent = description;\n'
         '      add("rect", { x: left + index * slot, y: top, width: slot, height: plotHeight,\n'
         '        class: "bar-hit-area" }, group);\n'
-        "      let stack = 0;\n"
-        "      series.forEach((item) => {\n"
-        "        const count = row[item.key] || 0; if (!visible.has(item.key) || !count) return;\n"
-        "        const barHeight = count / max * plotHeight;\n"
-        "        const y = top + plotHeight - (stack + count) / max * plotHeight;\n"
-        '        add("rect", { x, y, width: barWidth, height: barHeight, class: item.css }, group);\n'
-        "        stack += count;\n"
+        "      sources.forEach((sourceItem, sourceIndex) => {\n"
+        "        const barWidth = Math.max(2, slot * 0.34);\n"
+        "        const x = left + index * slot + slot * (0.12 + sourceIndex * 0.42);\n"
+        "        const counts = sourceCounts(row, sourceItem.key); let stack = 0;\n"
+        "        series.filter((item) => item.source === sourceItem.key).forEach((item) => {\n"
+        "          const count = counts[item.category] || 0; if (!visible.has(item.key) || !count) return;\n"
+        "          const barHeight = count / max * plotHeight;\n"
+        "          const y = top + plotHeight - (stack + count) / max * plotHeight;\n"
+        '          add("rect", { x, y, width: barWidth, height: barHeight, class: item.css }, group);\n'
+        "          stack += count;\n"
+        "        });\n"
         "      });\n"
         "      const focusTooltip = () => {\n"
         "        const bounds = group.getBoundingClientRect();\n"
@@ -338,9 +398,11 @@ def daily_graph_html(daily_data: list[dict[str, int | str]], *, end_date: dt.dat
         '        day: "numeric", month: "short", timeZone: "UTC"\n'
         '      }).format(new Date(date + "T00:00:00Z"));\n'
         "    });\n"
-        "    const hasVisibleData = cumulativeVisible\n"
-        "      ? values.some((row) => row.cumulative > 0)\n"
-        "      : values.some((row) => series.some((item) => visible.has(item.key) && row[item.key] > 0));\n"
+        "    const hasVisibleBars = values.some((row) => sources.some((sourceItem) =>\n"
+        "      series.some((item) => item.source === sourceItem.key && visible.has(item.key)\n"
+        "        && sourceCounts(row, sourceItem.key)[item.category] > 0)));\n"
+        "    const hasVisibleData = hasVisibleBars ||\n"
+        "      (cumulativeVisible && values.some((row) => row.cumulative > 0));\n"
         "    empty.textContent = cumulativeVisible || visible.size > 0\n"
         '      ? "No invite redeemers in this range." : "All graph series are hidden.";\n'
         "    empty.hidden = hasVisibleData;\n"
@@ -371,8 +433,7 @@ def progress_overview_html(
     generated_at: dt.datetime,
 ) -> str:
     """Render the progress snapshot and interactive daily stacked-bar graph."""
-    events = _unique_migration_events(events)
-    period_counts = _period_member_counts(events, generated_at=generated_at)
+    period_counts = _period_member_counts(_unique_migration_events(events), generated_at=generated_at)
     organiser_count, source_group_count = organiser_coverage
     organiser_percentage = organiser_count / source_group_count * 100 if source_group_count else 0
     member_count, member_group_total = member_coverage
@@ -406,9 +467,9 @@ def progress_overview_html(
                 "Forum attendee groups with members · of registered cities",
             ),
             metric_card("Migrated members", str(migrated_members), "current group members"),
-            metric_card("Invite redeemers · today", period_value("today"), "UTC calendar day"),
-            metric_card("Invite redeemers · this week", period_value("this week"), "Monday to today · UTC"),
-            metric_card("Invite redeemers · this month", period_value("this month"), "UTC calendar month"),
+            metric_card("Meetup Pro redeemers · today", period_value("today"), "UTC calendar day"),
+            metric_card("Meetup Pro redeemers · this week", period_value("this week"), "Monday to today · UTC"),
+            metric_card("Meetup Pro redeemers · this month", period_value("this month"), "UTC calendar month"),
         ]
     )
     if timeline_available:
@@ -425,7 +486,7 @@ def progress_overview_html(
         '<h2 id="progress-snapshot">Progress snapshot</h2>'
         f'<div class="metric-grid">{metric_cards}</div>'
         '<section class="progress-graph" aria-labelledby="migration-graph-title">'
-        '<h2 id="migration-graph-title">Daily migration invite redeemers</h2>'
+        '<h2 id="migration-graph-title">Daily invite redeemers by source</h2>'
         f"{chart}"
         "</section></section>"
     )
@@ -482,7 +543,7 @@ def meetup_group_rows(
     snapshot: dict[str, Any],
     attendee_groups: list[str],
     members_by_group: dict[str, set[str]],
-    invite_users_by_group: dict[str, set[str]],
+    invite_users_by_source: dict[str, dict[str, set[str]]],
     invite_rows: list[ReportRow] | None = None,
 ) -> list[ReportRow]:
     """Join raw Meetup Pro group counts to matching Forum attendee groups."""
@@ -523,12 +584,25 @@ def meetup_group_rows(
         forum_group = forum_groups_by_slug.get(city_slug) if city_slug is not None else None
         if forum_group is None:
             forum_members = 0
-            invite_members = 0
+            meetup_pro_members = 0
+            world_map_members = 0
             forum_group_label = "No matching city group"
         else:
             forum_members = len(members_by_group[forum_group])
-            invite_usernames = {username.casefold() for username in invite_users_by_group.get(forum_group, set())}
-            invite_members = sum(username.casefold() in invite_usernames for username in members_by_group[forum_group])
+            meetup_pro_users = {
+                username.casefold()
+                for username in invite_users_by_source.get(MEETUP_PRO_INVITE_SOURCE, {}).get(forum_group, set())
+            }
+            world_map_users = {
+                username.casefold()
+                for username in invite_users_by_source.get(WORLD_MAP_INVITE_SOURCE, {}).get(forum_group, set())
+            }
+            meetup_pro_members = sum(
+                username.casefold() in meetup_pro_users for username in members_by_group[forum_group]
+            )
+            world_map_members = sum(
+                username.casefold() in world_map_users for username in members_by_group[forum_group]
+            )
             forum_group_label = forum_group
         forum_group_cell: str | ReportLink = forum_group_label
         if forum_group is not None:
@@ -543,7 +617,8 @@ def meetup_group_rows(
                 "Members": str(count),
                 "Forum attendee group": forum_group_cell,
                 "Forum group members": str(forum_members),
-                "Current members who redeemed city link": str(invite_members),
+                "Current members who redeemed Meetup Pro city link": str(meetup_pro_members),
+                "Current members who redeemed World Map city link": str(world_map_members),
             }
         )
         if isinstance(urlname, str) and urlname:
@@ -572,10 +647,12 @@ def generate_all_reports(output_path: Path | None = None) -> Path:
         membership_rows, organiser_review_rows, user_audit_by_username
     )
     attendee_group_list = attendee_group_names(groups)
+    invite_group_names = list(dict.fromkeys([MIGRATED_GROUP_NAME, WORLD_MAP_GROUP_NAME, *attendee_group_list]))
     badge_group_names = list(dict.fromkeys([MIGRATED_GROUP_NAME, *attendee_group_list]))
-    members_by_group = group_members_from_rows(membership_rows, badge_group_names)
-    invite_report = invite_link_redemptions(badge_group_names, now=generated_at)
+    members_by_group = group_members_from_rows(membership_rows, invite_group_names)
+    invite_report = invite_link_redemptions(invite_group_names, now=generated_at)
     invite_users_by_group = invite_report.users_by_group
+    invite_users_by_source = invite_report.users_by_source
     invite_rows = invite_report.rows
     migrated_rows = build_attendee_report(
         [MIGRATED_GROUP_NAME],
@@ -583,10 +660,12 @@ def generate_all_reports(output_path: Path | None = None) -> Path:
         now=generated_at,
         members_by_group=members_by_group,
         user_audit_by_username=user_audit_by_username,
+        invite_users_by_source=invite_users_by_source,
     )
     attendee_rows = build_attendee_report(
         attendee_group_list,
         invite_users_by_group,
+        invite_users_by_source=invite_users_by_source,
         now=generated_at,
         members_by_group=members_by_group,
         user_audit_by_username=user_audit_by_username,
@@ -596,8 +675,19 @@ def generate_all_reports(output_path: Path | None = None) -> Path:
     )
     merge_badge_counts(attendee_rows, badge_rows)
     merge_badge_counts(migrated_rows, badge_rows)
+    world_map_group_rows = [
+        build_world_map_group_report(
+            members_by_group[WORLD_MAP_GROUP_NAME],
+            invite_users_by_source.get(WORLD_MAP_INVITE_SOURCE, {}).get(WORLD_MAP_GROUP_NAME, set()),
+            is_provisioned=any(group.get("name") == WORLD_MAP_GROUP_NAME for group in groups),
+        )
+    ]
     meetup_rows = meetup_group_rows(
-        meetup_snapshot, attendee_group_list, members_by_group, invite_users_by_group, invite_rows
+        meetup_snapshot,
+        attendee_group_list,
+        members_by_group,
+        invite_users_by_source,
+        invite_rows,
     )
     snapshot_timestamp = meetup_snapshot["generated_at"]
     snapshot_time = parse_utc_timestamp(snapshot_timestamp)
@@ -632,6 +722,12 @@ def generate_all_reports(output_path: Path | None = None) -> Path:
             INVITE_FIELDNAMES,
             invite_rows,
         ),
+        ReportSection(
+            "World Map tracking group",
+            "world-map-tracking-group",
+            WORLD_MAP_GROUP_FIELDNAMES,
+            world_map_group_rows,
+        ),
         ReportSection("Attendee groups and badges", "attendee-groups", COMBINED_ATTENDEE_FIELDNAMES, attendee_rows),
     ]
     overview_html = progress_overview_html(
@@ -649,6 +745,17 @@ def generate_all_reports(output_path: Path | None = None) -> Path:
         generated_at=generated_at,
         overview_html=overview_html,
         top_sections=[migrated_section],
+        reading_notes=[
+            "Group member counts show the current Forum roster. Invite counts show successful redemptions, "
+            "not link clicks.",
+            "Meetup Pro and World Map counts are source-specific and can include the same person; do not add "
+            "them to calculate unique members.",
+            "In the daily chart, the left stacked bar is Meetup Pro and the right stacked bar is World Map. "
+            "Meetup Pro segments are solid; World Map segments are diagonally hatched. Colors show account age. "
+            "The red cumulative line covers Meetup Pro migration redeemers only.",
+            "Unique redemptions are unique per invite link. A person who redeems multiple links can appear "
+            "in multiple rows.",
+        ],
     )
     write_private_html(content, destination, overwrite=is_latest_report)
     logger.info("Wrote community audit report to %s", destination.resolve())

@@ -22,3 +22,11 @@ Use these repository-wide notes for Python tooling, registry data, and documenta
 - Keep API operations safe to retry. Never expose credentials, attendee details, or private email addresses in logs, reports, or test output.
 - Prefer updating existing docs over creating duplicates. Keep documented behavior, commands, defaults, and examples consistent with the implementation.
 - Run `uv run python tools/lint.py` for Python/tooling changes. Review its diff because it formats and fixes files under `tools/` and `tests/`. For documentation-only changes, run `uv run mkdocs build --strict` and follow the contribution guide's preview and link checks when relevant.
+
+## API pagination and completeness
+
+- Assume every API list endpoint may be paginated, even when the first response looks complete or currently contains few records. Check the API contract for pagination metadata and limits before using list results to decide whether to create, update, delete, or report resources.
+- For Pretix, follow every `next` URL with `pretix_list_all`; keep its origin/path validation, detect repeated URLs, and compare the final number of records with the API's `count` when provided. Do not read only the first `results` page.
+- For Discourse, follow the endpoint's `page` or `offset` contract until the API's reported total is satisfied or the documented terminal page is reached. Check access flags, response shape, stable counts, and repeated/overlapping pages. Missing totals or incomplete pages must fail closed before mutations or before presenting a report as complete.
+- For cursor-based APIs such as Meetup GraphQL, follow `hasNextPage` until false, require a usable cursor for every continuation, reject repeated cursors, validate page shape, and compare accumulated records with `totalCount` when available.
+- Do not infer completeness from a default page size, a single successful GET, or a non-empty result list. Prefer shared pagination helpers and add focused multi-page, empty-page, malformed-metadata, repeated-cursor/URL, and changing-count coverage for pagination changes.

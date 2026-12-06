@@ -72,6 +72,9 @@ def fetch_group_urlnames(client: MeetupGraphQLClient) -> list[dict[str, str]]:
     """
     groups: list[dict[str, str]] = []
     cursor: str | None = None
+    seen_cursors: set[str] = set()
+    seen_group_urlnames: set[str] = set()
+    expected_group_count: int | None = None
 
     while True:
         data = client.graphql(query, {"urlname": PRO_NETWORK, "cursor": cursor})
@@ -81,18 +84,47 @@ def fetch_group_urlnames(client: MeetupGraphQLClient) -> list[dict[str, str]]:
         search = network.get("groupsSearch")
         if search is None:
             raise RuntimeError("Meetup did not return a group search result")
-        for edge in search.get("edges", []):
+        page_count = search.get("totalCount")
+        edges = search.get("edges")
+        page_info = search.get("pageInfo")
+        if not isinstance(page_count, int) or isinstance(page_count, bool) or page_count < 0:
+            raise RuntimeError("Meetup returned an invalid total group count")
+        if expected_group_count is not None and page_count != expected_group_count:
+            raise RuntimeError("Meetup group count changed during pagination; rerun the export")
+        expected_group_count = page_count
+        if not isinstance(edges, list) or not isinstance(page_info, dict):
+            raise RuntimeError("Meetup returned malformed group pagination data")
+        for edge in edges:
+            if not isinstance(edge, dict):
+                raise RuntimeError("Meetup returned an invalid group edge")
             node = edge.get("node", {})
-            groups.append({"name": node.get("name", ""), "urlname": node.get("urlname", "")})
+            if not isinstance(node, dict):
+                raise RuntimeError("Meetup returned an invalid group record")
+            name = node.get("name")
+            urlname = node.get("urlname")
+            if not isinstance(name, str) or not name or not isinstance(urlname, str) or not urlname:
+                raise RuntimeError("Meetup returned a group without a valid name or URL name")
+            if urlname in seen_group_urlnames:
+                raise RuntimeError("Meetup group pages overlapped; rerun the export")
+            seen_group_urlnames.add(urlname)
+            groups.append({"name": name, "urlname": urlname})
 
-        page_info = search.get("pageInfo", {})
-        if page_info.get("hasNextPage"):
-            cursor = page_info.get("endCursor")
-            if not cursor:
+        has_next_page = page_info.get("hasNextPage")
+        if not isinstance(has_next_page, bool):
+            raise RuntimeError("Meetup returned invalid group page information")
+        if has_next_page:
+            next_cursor = page_info.get("endCursor")
+            if not isinstance(next_cursor, str) or not next_cursor:
                 raise RuntimeError("Meetup indicated another group page but returned no cursor")
+            if next_cursor in seen_cursors:
+                raise RuntimeError("Meetup returned a repeated group cursor")
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
         else:
             break
 
+    if len(groups) != expected_group_count:
+        raise RuntimeError(f"Meetup returned {len(groups)} of {expected_group_count} groups")
     return groups
 
 
@@ -110,6 +142,7 @@ def fetch_group_organisers(client: MeetupGraphQLClient, group_urlname: str) -> l
     query ($urlname: String!, $cursor: String) {
       groupByUrlname(urlname: $urlname) {
         memberships(first: 200, after: $cursor, filter: {}) {
+          totalCount
           pageInfo { endCursor hasNextPage }
           edges { node {
             id
@@ -125,6 +158,10 @@ def fetch_group_organisers(client: MeetupGraphQLClient, group_urlname: str) -> l
     """
     organisers: list[dict[str, str]] = []
     cursor: str | None = None
+    seen_cursors: set[str] = set()
+    seen_membership_ids: set[str] = set()
+    expected_membership_count: int | None = None
+    membership_records_seen = 0
 
     while True:
         data = client.graphql(query, {"urlname": group_urlname, "cursor": cursor})
@@ -135,8 +172,27 @@ def fetch_group_organisers(client: MeetupGraphQLClient, group_urlname: str) -> l
         memberships = group.get("memberships")
         if memberships is None:
             raise RuntimeError(f"Meetup did not return memberships for '{group_urlname}'")
-        for edge in memberships.get("edges", []):
+        page_count = memberships.get("totalCount")
+        edges = memberships.get("edges")
+        page_info = memberships.get("pageInfo")
+        if not isinstance(page_count, int) or isinstance(page_count, bool) or page_count < 0:
+            raise RuntimeError(f"Meetup returned an invalid membership count for '{group_urlname}'")
+        if expected_membership_count is not None and page_count != expected_membership_count:
+            raise RuntimeError(f"Meetup membership count changed for '{group_urlname}'; rerun the export")
+        expected_membership_count = page_count
+        if not isinstance(edges, list) or not isinstance(page_info, dict):
+            raise RuntimeError(f"Meetup returned malformed membership pagination data for '{group_urlname}'")
+        for edge in edges:
+            if not isinstance(edge, dict):
+                raise RuntimeError(f"Meetup returned an invalid membership edge for '{group_urlname}'")
             node = edge.get("node", {})
+            if not isinstance(node, dict):
+                raise RuntimeError(f"Meetup returned an invalid membership record for '{group_urlname}'")
+            membership_id = node.get("id")
+            if not isinstance(membership_id, str) or not membership_id or membership_id in seen_membership_ids:
+                raise RuntimeError(f"Meetup returned a missing or repeated membership for '{group_urlname}'")
+            seen_membership_ids.add(membership_id)
+            membership_records_seen += 1
             role = node.get("highestCurrentRole")
             is_leader = node.get("isLeader", False)
             is_organiser = node.get("isOrganizer", False)
@@ -152,16 +208,27 @@ def fetch_group_organisers(client: MeetupGraphQLClient, group_urlname: str) -> l
                 }
             )
 
-        page_info = memberships.get("pageInfo", {})
-        if page_info.get("hasNextPage"):
-            cursor = page_info.get("endCursor")
-            if not cursor:
+        has_next_page = page_info.get("hasNextPage")
+        if not isinstance(has_next_page, bool):
+            raise RuntimeError(f"Meetup returned invalid membership page information for '{group_urlname}'")
+        if has_next_page:
+            next_cursor = page_info.get("endCursor")
+            if not isinstance(next_cursor, str) or not next_cursor:
                 raise RuntimeError(
                     f"Meetup indicated another membership page for '{group_urlname}' but returned no cursor"
                 )
+            if next_cursor in seen_cursors:
+                raise RuntimeError(f"Meetup returned a repeated membership cursor for '{group_urlname}'")
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
         else:
             break
 
+    if membership_records_seen != expected_membership_count:
+        raise RuntimeError(
+            f"Meetup returned {membership_records_seen} of {expected_membership_count} memberships "
+            f"for '{group_urlname}'"
+        )
     return organisers
 
 
