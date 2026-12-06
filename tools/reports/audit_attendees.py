@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import datetime as dt
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import quote, urljoin, urlparse
 
@@ -17,14 +17,16 @@ from tools.common.ansible_events_lib import (
     INVITE_LIST_STATUSES,
     MIGRATED_GROUP_NAME,
     MEETUP_INVITE_DESCRIPTION_PREFIX,
+    MEETUP_PRO_INVITE_SOURCE,
+    WORLD_MAP_GROUP_NAME,
+    WORLD_MAP_INVITE_SOURCE,
+    WORLD_MAP_INVITE_DESCRIPTION_PREFIX,
     ApiError,
-    discourse_req,
     logger,
 )
 from tools.common.reporting import (
     ReportLink,
     ReportRow,
-    DATA_EXPLORER_RESULT_LIMIT,
     REPORT_ICON_NEGATIVE,
     REPORT_ICON_POSITIVE,
     REPORT_INVITE_STATUS_ACTIVE,
@@ -34,6 +36,7 @@ from tools.common.reporting import (
     membership_user_ids_by_username,
     parse_utc_timestamp,
     response_records,
+    run_data_explorer_query,
     usernames_for_groups,
 )
 
@@ -45,8 +48,10 @@ FIELDNAMES = [
     "Attendee group",
     "Members",
     *(f"Accounts created in past {days} day(s)" for days in ACCOUNT_AGE_DAYS),
-    "Forum invite-link members",
-    "Forum invite-link members (%)",
+    "Meetup Pro invite-link members",
+    "Meetup Pro invite-link members (%)",
+    "World Map invite-link members",
+    "World Map invite-link members (%)",
 ]
 
 BADGE_AWARD_FIELDNAMES = ["Meetup attendee badge awards", "Meetup migrated badge awards"]
@@ -67,27 +72,40 @@ def classify_account_date(redeemed_at: dt.datetime, account_created_at: dt.datet
 
 @dataclass(frozen=True)
 class InviteRedemptionEvent:
-    """A matched migration invite redemption with account creation context."""
+    """A matched source-specific invite redemption with account creation context."""
 
     invitee: str
     redeemed_at: dt.datetime
     account_created_at: dt.datetime | None
+    source: str
 
 
 @dataclass(frozen=True)
 class InviteRedemptionReport:
-    """Invite report data, including optional dated events for the progress graph."""
+    """Invite report data, source attribution, and optional progress-graph context."""
 
     users_by_group: dict[str, set[str]]
     rows: list[ReportRow]
     events: list[InviteRedemptionEvent]
     timeline_available: bool
     timeline_issue: str | None = None
+    users_by_source: dict[str, dict[str, set[str]]] = field(default_factory=dict)
 
     def __iter__(self) -> Iterator[Any]:
         """Preserve the original two-value unpacking interface."""
         yield self.users_by_group
         yield self.rows
+
+
+WORLD_MAP_GROUP_FIELDNAMES = [
+    "Tracking group",
+    "Status",
+    "Members",
+    "Members who redeemed a World Map invite",
+    "World Map invite-link members (%)",
+]
+
+UNKNOWN_INVITE_SOURCE = "Unknown"
 
 
 def attendee_group_names(groups: list[dict[str, Any]]) -> list[str]:
@@ -134,13 +152,35 @@ def _invite_url(invite: dict[str, Any], key: str) -> str:
 def invite_metadata_by_key() -> dict[str, dict[str, Any]]:
     """Look up gundalow's pending and expired invite links by key."""
     metadata_by_key: dict[str, dict[str, Any]] = {}
+    seen_invite_ids: set[int] = set()
     for status in INVITE_LIST_STATUSES:
         offset = 0
+        expected_count: int | None = None
         endpoint = f"u/{INVITE_API_USERNAME}/invited/{status}.json"
         while True:
             data = get_json(endpoint, run_as=INVITE_API_USERNAME, offset=offset)
+            if data.get("error") or data.get("can_see_invite_details") is not True:
+                raise ApiError("Discourse did not allow access to complete invite metadata")
             invites = response_records(data, "invites", endpoint)
+            counts = data.get("counts")
+            if not isinstance(counts, dict):
+                raise ApiError("Discourse invite response is missing its pagination counts")
+            page_count = counts.get(status)
+            if not isinstance(page_count, int) or isinstance(page_count, bool) or page_count < 0:
+                raise ApiError(f"Discourse invite response has an invalid {status} count")
+            if expected_count is not None and page_count != expected_count:
+                raise ApiError("Discourse invite count changed during pagination; rerun the report")
+            expected_count = page_count
+            if not invites and offset < expected_count:
+                raise ApiError("Discourse invite pagination ended before all records were read")
+
             for invite in invites:
+                invite_id = invite.get("id")
+                if not isinstance(invite_id, int) or isinstance(invite_id, bool) or invite_id < 1:
+                    raise ApiError("Discourse invite response contains an invalid invite ID")
+                if invite_id in seen_invite_ids:
+                    raise ApiError("Discourse invite pages overlapped; rerun the report")
+                seen_invite_ids.add(invite_id)
                 if invite.get("email"):
                     # Email-targeted invites are not reusable campaign links.
                     continue
@@ -170,12 +210,15 @@ def invite_metadata_by_key() -> dict[str, dict[str, Any]]:
                     "max_redemptions_allowed": invite.get("max_redemptions_allowed"),
                     "redemption_count": invite.get("redemption_count"),
                     "expired": invite.get("expired"),
+                    "domain": invite.get("domain"),
                     "grants_admin": invite.get("grants_admin"),
                     "grants_moderator": invite.get("grants_moderator"),
                 }
-            if not invites:
-                break
             offset += len(invites)
+            if offset >= expected_count:
+                break
+        if offset != expected_count:
+            raise ApiError(f"Discourse returned {offset} {status} invites, expected {expected_count}")
     return metadata_by_key
 
 
@@ -186,73 +229,56 @@ def invite_link_redemptions(
 ) -> InviteRedemptionReport:
     """Attribute redemptions and validate gundalow's attendee invite links."""
     report_time = (now or dt.datetime.now(dt.UTC)).astimezone(dt.UTC)
-    endpoint = f"admin/plugins/explorer/queries/{INVITE_REDEMPTIONS_QUERY_ID}/run.json"
-    result = discourse_req(
-        "POST",
-        endpoint,
-        {"params": "{}", "limit": DATA_EXPLORER_RESULT_LIMIT},
+    records = run_data_explorer_query(
+        INVITE_REDEMPTIONS_QUERY_ID,
+        ("invitee", "inviter", "invite_key", "redeemed_at", "account_created_at"),
     )
-    if result.get("success") is not True or result.get("errors"):
-        errors = result.get("errors")
-        raise ApiError(f"Discourse Data Explorer query {INVITE_REDEMPTIONS_QUERY_ID} failed: {errors!r}")
-
-    columns = result.get("columns")
-    rows = result.get("rows")
-    if not isinstance(columns, list) or any(not isinstance(column, str) for column in columns):
-        raise ApiError("Discourse invite-redemption query returned invalid columns")
-    if not isinstance(rows, list):
-        raise ApiError("Discourse invite-redemption query returned invalid rows")
-    required_columns = ("invitee", "inviter", "invite_key")
-    if any(column not in columns for column in required_columns):
-        raise ApiError("Discourse invite-redemption query must return invitee, inviter, and invite_key")
-    result_count = result.get("result_count")
-    if isinstance(result_count, int) and not isinstance(result_count, bool) and result_count > len(rows):
-        raise ApiError(
-            f"Discourse invite-redemption query returned {len(rows)} of {result_count} rows; "
-            "increase its result limit or paginate the query"
-        )
-
-    indices = {column: columns.index(column) for column in required_columns}
-    timeline_columns = ("redeemed_at", "account_created_at")
-    timeline_available = all(column in columns for column in timeline_columns)
-    timeline_issue = (
-        None
-        if timeline_available
-        else (
-            "The graph and period counts are unavailable. Update Data Explorer query 34 to return "
-            "redeemed_at and account_created_at."
-        )
-    )
-    if timeline_available:
-        indices.update({column: columns.index(column) for column in timeline_columns})
     link_metadata = invite_metadata_by_key()
     wanted_groups = set(group_names)
     users_by_group = {group_name: set() for group_name in group_names}
+    users_by_source: dict[str, dict[str, set[str]]] = {
+        source: {group_name: set() for group_name in group_names}
+        for source in (MEETUP_PRO_INVITE_SOURCE, WORLD_MAP_INVITE_SOURCE)
+    }
+    registered_invites = {
+        f"{MEETUP_INVITE_DESCRIPTION_PREFIX}{city.city}": (MEETUP_PRO_INVITE_SOURCE, city.attendee_group)
+        for city in CITIES
+    }
+    registered_invites.update(
+        {
+            f"{WORLD_MAP_INVITE_DESCRIPTION_PREFIX}{city.city}": (WORLD_MAP_INVITE_SOURCE, city.attendee_group)
+            for city in CITIES
+        }
+    )
     users_by_invite: dict[str, set[str]] = {}
     events: list[InviteRedemptionEvent] = []
-    unmatched_invites = 0
+    unmatched_invitees: set[str] = set()
+    unmatched_invite_rows = 0
     invalid_redemption_timestamps = 0
+    timeline_available = True
+    timeline_issue: str | None = None
     inviter_name = INVITE_API_USERNAME.casefold()
-    for row in rows:
-        if not isinstance(row, list) or len(row) < len(columns):
-            raise ApiError("Discourse invite-redemption query returned a malformed row")
-        invitee = row[indices["invitee"]]
-        inviter = row[indices["inviter"]]
-        invite_key = row[indices["invite_key"]]
+    for row in records:
+        invitee = row["invitee"]
+        inviter = row["inviter"]
+        invite_key = row["invite_key"]
         if not all(isinstance(value, str) for value in (invitee, inviter, invite_key)):
             raise ApiError("Discourse invite-redemption query returned invalid invite data")
         if inviter.casefold() != inviter_name:
             continue
         metadata = link_metadata.get(invite_key)
         if metadata is None:
-            unmatched_invites += 1
+            unmatched_invitees.add(invitee.casefold())
+            unmatched_invite_rows += 1
             continue
         users_by_invite.setdefault(invite_key, set()).add(invitee.casefold())
         invite_groups = metadata["groups"]
         for group_name in wanted_groups.intersection(invite_groups):
             users_by_group[group_name].add(invitee.casefold())
-        if timeline_available and MIGRATED_GROUP_NAME in invite_groups:
-            redeemed_at = parse_utc_timestamp(row[indices["redeemed_at"]])
+        description = metadata["description"]
+        registered_source = registered_invites.get(description)
+        if registered_source is not None:
+            redeemed_at = parse_utc_timestamp(row["redeemed_at"])
             if redeemed_at is None:
                 invalid_redemption_timestamps += 1
             else:
@@ -260,29 +286,34 @@ def invite_link_redemptions(
                     InviteRedemptionEvent(
                         invitee=invitee,
                         redeemed_at=redeemed_at,
-                        account_created_at=parse_utc_timestamp(row[indices["account_created_at"]]),
+                        account_created_at=parse_utc_timestamp(row["account_created_at"]),
+                        source=registered_source[0],
                     )
                 )
+        if registered_source is not None:
+            source, attendee_group = registered_source
+            if attendee_group in wanted_groups.intersection(invite_groups):
+                users_by_source[source][attendee_group].add(invitee.casefold())
 
-    if unmatched_invites:
-        logger.warning("%d redeemed invite record(s) had no active or expired invite metadata", unmatched_invites)
+    if unmatched_invite_rows:
+        logger.warning("%d redeemed invite record(s) had no active or expired invite metadata", unmatched_invite_rows)
         if timeline_available and timeline_issue is None:
             timeline_issue = (
-                f"{unmatched_invites} redemption row(s) could not be matched to available invite metadata and "
+                f"{unmatched_invite_rows} redemption row(s) could not be matched to available invite metadata and "
                 "were excluded from the graph and period counts."
             )
     if invalid_redemption_timestamps:
         timeline_available = False
         timeline_issue = (
             f"The graph and period counts are unavailable because {invalid_redemption_timestamps} matched "
-            "migration redemption row(s) had a missing or invalid redeemed_at timestamp."
+            "migration or World Map redemption row(s) had a missing or invalid redeemed_at timestamp."
         )
 
     invite_rows: list[ReportRow] = []
     city_by_slug = {city.slug: city for city in CITIES}
     for invite_key, metadata in link_metadata.items():
         all_invite_groups = sorted(metadata["groups"], key=str.casefold)
-        if not wanted_groups.intersection(all_invite_groups):
+        if not wanted_groups.intersection(all_invite_groups) and metadata["description"] not in registered_invites:
             continue
 
         max_uses = metadata["max_redemptions_allowed"]
@@ -316,21 +347,30 @@ def invite_link_redemptions(
         # migration tracking group, with no staff role grants.
         attendee_groups = [name for name in all_invite_groups if name.startswith(f"{ATTENDEE_GROUP_PREFIX}-")]
         expected_description = None
+        source = invite_source(metadata["description"])
+        expected_groups: set[str] | None = None
         if len(attendee_groups) == 1:
             city_slug = attendee_groups[0].removeprefix(f"{ATTENDEE_GROUP_PREFIX}-")
             city = city_by_slug.get(city_slug)
             if city is not None:
-                expected_description = f"{MEETUP_INVITE_DESCRIPTION_PREFIX}{city.city}"
+                if source == WORLD_MAP_INVITE_SOURCE:
+                    expected_description = f"{WORLD_MAP_INVITE_DESCRIPTION_PREFIX}{city.city}"
+                    expected_groups = {attendee_groups[0], WORLD_MAP_GROUP_NAME}
+                elif source == MEETUP_PRO_INVITE_SOURCE:
+                    expected_description = f"{MEETUP_INVITE_DESCRIPTION_PREFIX}{city.city}"
+                    expected_groups = {attendee_groups[0], MIGRATED_GROUP_NAME}
         configuration_valid = (
             len(attendee_groups) == 1
-            and set(all_invite_groups) == {attendee_groups[0], MIGRATED_GROUP_NAME}
+            and expected_groups == set(all_invite_groups)
             and metadata["description"] == expected_description
+            and not metadata.get("domain")
             and metadata["grants_admin"] is False
             and metadata["grants_moderator"] is False
         )
         invite_rows.append(
             {
                 "Invite": ReportLink(metadata["description"], metadata["url"]),
+                "Source": source,
                 "Created (UTC)": metadata["created_at"].strftime("%Y-%m-%d %H:%M:%S")
                 if metadata["created_at"] is not None
                 else "Unknown",
@@ -348,9 +388,10 @@ def invite_link_redemptions(
             }
         )
     invite_rows.sort(key=lambda row: (str(row["Invite"]).casefold(), str(row["Created (UTC)"])))
-    if unmatched_invites:
+    if unmatched_invite_rows:
         invite_rows.append(
             {
+                "Source": UNKNOWN_INVITE_SOURCE,
                 "Invite": "Unmatched redemption rows (link may be exhausted or unavailable)",
                 "Created (UTC)": "—",
                 "Expires (UTC)": "Unknown",
@@ -359,10 +400,28 @@ def invite_link_redemptions(
                 "Group / role check": "? Not validated",
                 "Redemptions / limit": "Unknown",
                 "Remaining uses": "Unknown",
-                "Unique redemptions": str(unmatched_invites),
+                "Unique redemptions": str(len(unmatched_invitees)),
             }
         )
-    return InviteRedemptionReport(users_by_group, invite_rows, events, timeline_available, timeline_issue)
+    return InviteRedemptionReport(
+        users_by_group,
+        invite_rows,
+        events,
+        timeline_available,
+        timeline_issue,
+        users_by_source,
+    )
+
+
+def invite_source(description: Any) -> str:
+    """Classify a reusable invite by its stable source-specific description."""
+    if not isinstance(description, str):
+        return UNKNOWN_INVITE_SOURCE
+    if description.startswith(WORLD_MAP_INVITE_DESCRIPTION_PREFIX):
+        return WORLD_MAP_INVITE_SOURCE
+    if description.startswith(MEETUP_INVITE_DESCRIPTION_PREFIX):
+        return MEETUP_PRO_INVITE_SOURCE
+    return UNKNOWN_INVITE_SOURCE
 
 
 def user_audit_by_id(rows: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
@@ -383,19 +442,19 @@ def user_audit_by_id(rows: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
         usernames[username.casefold()] = user_id
 
         normalized = dict(row)
-        for field in ("created_at", "last_seen_at"):
-            raw_value = row.get(field)
+        for timestamp_field in ("created_at", "last_seen_at"):
+            raw_value = row.get(timestamp_field)
             parsed_value = parse_utc_timestamp(raw_value)
             if raw_value is not None and parsed_value is None:
-                raise ApiError(f"Meetup user audit query returned an invalid {field} for {username!r}")
-            normalized[field] = parsed_value
-        for field in MEETUP_USER_AUDIT_BADGE_COUNT_COLUMNS:
-            value = row.get(field)
+                raise ApiError(f"Meetup user audit query returned an invalid {timestamp_field} for {username!r}")
+            normalized[timestamp_field] = parsed_value
+        for badge_count_field in MEETUP_USER_AUDIT_BADGE_COUNT_COLUMNS:
+            value = row.get(badge_count_field)
             if isinstance(value, str) and value.isdecimal():
                 value = int(value)
             if not isinstance(value, int) or isinstance(value, bool) or value < 0:
-                raise ApiError(f"Meetup user audit query returned an invalid {field} for {username!r}")
-            normalized[field] = value
+                raise ApiError(f"Meetup user audit query returned an invalid {badge_count_field} for {username!r}")
+            normalized[badge_count_field] = value
         audit_by_id[user_id] = normalized
     return audit_by_id
 
@@ -440,6 +499,7 @@ def build_report(
     groups: list[str],
     invite_link_users: set[str] | dict[str, set[str]],
     *,
+    invite_users_by_source: dict[str, dict[str, set[str]]] | None = None,
     now: dt.datetime | None = None,
     members_by_group: dict[str, set[str]] | None = None,
     user_audit_by_username: dict[str, dict[str, Any]] | None = None,
@@ -466,18 +526,30 @@ def build_report(
         usernames = members_by_group[group_name]
         ages, unknown_dates = _account_age_counts(usernames, created_at_by_username, now=report_time)
         member_count = len(usernames)
-        if isinstance(invite_link_users, dict):
+        meetup_pro_source_users = (invite_users_by_source or {}).get(MEETUP_PRO_INVITE_SOURCE)
+        if meetup_pro_source_users is not None:
+            invite_users = {username.casefold() for username in meetup_pro_source_users.get(group_name, set())}
+            invite_link_count = sum(username.casefold() in invite_users for username in usernames)
+        elif isinstance(invite_link_users, dict):
             invite_users = {username.casefold() for username in invite_link_users.get(group_name, set())}
             invite_link_count = sum(username.casefold() in invite_users for username in usernames)
         else:
             invite_link_count = len(usernames & invite_link_users)
+        world_map_users = {
+            username.casefold()
+            for username in (invite_users_by_source or {}).get(WORLD_MAP_INVITE_SOURCE, {}).get(group_name, set())
+        }
+        world_map_count = sum(username.casefold() in world_map_users for username in usernames)
         invite_link_percentage = f"{invite_link_count / member_count * 100:.1f}%" if member_count else "N/A"
+        world_map_percentage = f"{world_map_count / member_count * 100:.1f}%" if member_count else "N/A"
         row = {
             "Attendee group": [group_name],
             "Members": str(member_count),
             **{f"Accounts created in past {days} day(s)": str(ages[days]) for days in ACCOUNT_AGE_DAYS},
-            "Forum invite-link members": str(invite_link_count),
-            "Forum invite-link members (%)": invite_link_percentage,
+            "Meetup Pro invite-link members": str(invite_link_count),
+            "Meetup Pro invite-link members (%)": invite_link_percentage,
+            "World Map invite-link members": str(world_map_count),
+            "World Map invite-link members (%)": world_map_percentage,
         }
         if unknown_dates:
             logger.warning("%s: %d member account creation date(s) unavailable", group_name, unknown_dates)
@@ -517,3 +589,28 @@ def build_badges_report(
             }
         )
     return rows
+
+
+def build_world_map_group_report(
+    members: set[str], redeemed_users: set[str], *, is_provisioned: bool = True
+) -> ReportRow:
+    """Summarize the World Map tracking group, flagging when it is not provisioned."""
+    if not is_provisioned:
+        return {
+            "Tracking group": [WORLD_MAP_GROUP_NAME],
+            "Status": "⚠ Not provisioned",
+            "Members": "—",
+            "Members who redeemed a World Map invite": "—",
+            "World Map invite-link members (%)": "N/A",
+        }
+
+    redeemed = {username.casefold() for username in redeemed_users}
+    redeemed_members = sum(username.casefold() in redeemed for username in members)
+    percentage = f"{redeemed_members / len(members) * 100:.1f}%" if members else "N/A"
+    return {
+        "Tracking group": [WORLD_MAP_GROUP_NAME],
+        "Status": "✅ Provisioned",
+        "Members": str(len(members)),
+        "Members who redeemed a World Map invite": str(redeemed_members),
+        "World Map invite-link members (%)": percentage,
+    }

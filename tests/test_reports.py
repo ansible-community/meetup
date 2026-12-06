@@ -9,6 +9,7 @@ import pytest
 from tools.common.ansible_events_lib import (
     ApiError,
     MIGRATED_GROUP_NAME,
+    WORLD_MAP_GROUP_NAME,
 )
 from tools.common.cities import ARCHIVED_CITIES, CITIES
 from tools.common import reporting
@@ -75,8 +76,14 @@ def test_list_discourse_groups_paginates_and_keeps_empty_group_directory(monkeyp
 def test_group_member_usernames_paginates_deduplicates_and_accepts_empty(monkeypatch: pytest.MonkeyPatch) -> None:
     responses = iter(
         [
-            {"members": [{"username": f"user-{i}"} for i in range(reporting.GROUP_MEMBERS_PAGE_SIZE)]},
-            {"members": [{"username": "user-0"}, {"username": "last"}]},
+            {
+                "members": [{"username": f"user-{i}"} for i in range(reporting.GROUP_MEMBERS_PAGE_SIZE)],
+                "meta": {"total": reporting.GROUP_MEMBERS_PAGE_SIZE + 2, "offset": 0, "limit": 200},
+            },
+            {
+                "members": [{"username": "user-200"}, {"username": "last"}],
+                "meta": {"total": reporting.GROUP_MEMBERS_PAGE_SIZE + 2, "offset": 200, "limit": 200},
+            },
         ]
     )
     requests: list[tuple[str, dict[str, object]]] = []
@@ -89,18 +96,26 @@ def test_group_member_usernames_paginates_deduplicates_and_accepts_empty(monkeyp
 
     usernames = reporting.group_member_usernames("meetup-attendee-new-york")
 
-    assert len(usernames) == reporting.GROUP_MEMBERS_PAGE_SIZE + 1
+    assert len(usernames) == reporting.GROUP_MEMBERS_PAGE_SIZE + 2
     assert requests == [
         ("groups/meetup-attendee-new-york/members.json", {"offset": 0, "limit": 200}),
         ("groups/meetup-attendee-new-york/members.json", {"offset": 200, "limit": 200}),
     ]
 
-    monkeypatch.setattr(reporting, "discourse_get_json", lambda *_args, **_kwargs: {"members": []})
+    monkeypatch.setattr(
+        reporting,
+        "discourse_get_json",
+        lambda *_args, **_kwargs: {"members": [], "meta": {"total": 0, "offset": 0, "limit": 200}},
+    )
     assert reporting.group_member_usernames("empty") == set()
 
 
 def test_group_member_usernames_rejects_malformed_member(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(reporting, "discourse_get_json", lambda *_args, **_kwargs: {"members": [{}]})
+    monkeypatch.setattr(
+        reporting,
+        "discourse_get_json",
+        lambda *_args, **_kwargs: {"members": [{}], "meta": {"total": 1, "offset": 0, "limit": 200}},
+    )
 
     with pytest.raises(ApiError, match="without a username"):
         reporting.group_member_usernames("organisers")
@@ -201,6 +216,7 @@ def test_fetch_all_groups_paginates_and_preserves_member_counts() -> None:
                         "data": {
                             "proNetwork": {
                                 "groupsSearch": {
+                                    "totalCount": 2,
                                     "edges": [
                                         {
                                             "node": {
@@ -219,6 +235,7 @@ def test_fetch_all_groups_paginates_and_preserves_member_counts() -> None:
                         "data": {
                             "proNetwork": {
                                 "groupsSearch": {
+                                    "totalCount": 2,
                                     "edges": [
                                         {
                                             "node": {
@@ -256,7 +273,8 @@ def test_fetch_all_groups_rejects_missing_member_count() -> None:
                 "data": {
                     "proNetwork": {
                         "groupsSearch": {
-                            "edges": [{"node": {"name": "Ansible London", "memberships": None}}],
+                            "totalCount": 1,
+                            "edges": [{"node": {"id": "1", "name": "Ansible London", "memberships": None}}],
                             "pageInfo": {"hasNextPage": False},
                         }
                     }
@@ -373,31 +391,77 @@ def test_invite_link_redemptions_reports_status_and_deduplicates_users(monkeypat
             "grants_admin": True,
             "grants_moderator": False,
         },
+        "world-map-key": {
+            "description": "World Map invite: London",
+            "url": "https://forum.ansible.com/invites/world-map-key",
+            "groups": {"meetup-attendee-london", WORLD_MAP_GROUP_NAME},
+            "list_status": "pending",
+            "created_at": now - dt.timedelta(hours=12),
+            "expires_at": now + dt.timedelta(days=10),
+            "max_redemptions_allowed": 5000,
+            "redemption_count": 2,
+            "expired": False,
+            "grants_admin": False,
+            "grants_moderator": False,
+        },
+        "bad-world-map-key": {
+            "description": "World Map invite: London",
+            "url": "https://forum.ansible.com/invites/bad-world-map-key",
+            "groups": {"meetup-attendee-london", WORLD_MAP_GROUP_NAME, MIGRATED_GROUP_NAME},
+            "list_status": "pending",
+            "created_at": now - dt.timedelta(hours=10),
+            "expires_at": now + dt.timedelta(days=10),
+            "max_redemptions_allowed": 5000,
+            "redemption_count": 1,
+            "expired": False,
+            "grants_admin": False,
+            "grants_moderator": False,
+        },
     }
-    result = {
-        "success": True,
-        "errors": [],
-        "columns": ["invitee", "inviter", "invite_key"],
-        "rows": [
-            ["Alice", "gundalow", "london-key"],
-            ["alice", "gundalow", "london-key"],
-            ["Bob", "gundalow", "expired-key"],
-        ],
-        "result_count": 3,
-    }
-    monkeypatch.setattr(audit_attendees, "discourse_req", lambda *_args, **_kwargs: result)
+    records = [
+        {
+            "invitee": invitee,
+            "inviter": "gundalow",
+            "invite_key": key,
+            "redeemed_at": now.isoformat(),
+            "account_created_at": now.isoformat(),
+        }
+        for invitee, key in [
+            ("Alice", "london-key"),
+            ("alice", "london-key"),
+            ("Bob", "expired-key"),
+            ("Alice", "world-map-key"),
+            ("ALICE", "world-map-key"),
+            ("Charlie", "bad-world-map-key"),
+        ]
+    ]
+    monkeypatch.setattr(audit_attendees, "run_data_explorer_query", lambda *_args, **_kwargs: records)
     monkeypatch.setattr(audit_attendees, "invite_metadata_by_key", lambda: metadata)
 
-    users_by_group, rows = audit_attendees.invite_link_redemptions(
-        [MIGRATED_GROUP_NAME, "meetup-attendee-london", "meetup-attendee-buenosaires"], now=now
+    invite_report = audit_attendees.invite_link_redemptions(
+        [MIGRATED_GROUP_NAME, WORLD_MAP_GROUP_NAME, "meetup-attendee-london", "meetup-attendee-buenosaires"],
+        now=now,
     )
+    users_by_group = invite_report.users_by_group
+    users_by_source = invite_report.users_by_source
+    rows = invite_report.rows
 
     rows_by_invite = {row["Invite"]: row for row in rows}
     london = rows_by_invite["Join Ansible London"]
+    world_map_london = next(row for row in rows if row["Groups"] == ["meetup-attendee-london", WORLD_MAP_GROUP_NAME])
+    bad_world_map_london = next(
+        row for row in rows if row["Groups"] == ["meetup-attendee-london", MIGRATED_GROUP_NAME, WORLD_MAP_GROUP_NAME]
+    )
     buenos_aires = rows_by_invite["Join Ansible Buenos Aires"]
     misconfigured = rows_by_invite["Join Ansible London (old configuration)"]
-    assert users_by_group["meetup-attendee-london"] == {"alice"}
+    assert users_by_group["meetup-attendee-london"] == {"alice", "charlie"}
     assert users_by_group["meetup-attendee-buenosaires"] == {"bob"}
+    assert users_by_group[WORLD_MAP_GROUP_NAME] == {"alice", "charlie"}
+    assert users_by_source[audit_attendees.WORLD_MAP_INVITE_SOURCE]["meetup-attendee-london"] == {
+        "alice",
+        "charlie",
+    }
+    assert users_by_source[audit_attendees.MEETUP_PRO_INVITE_SOURCE]["meetup-attendee-london"] == {"alice"}
     assert london["Link status (API)"] == "✅ Active (API)"
     assert isinstance(london["Invite"], reporting.ReportLink)
     assert london["Invite"].href == "https://forum.ansible.com/invites/london-key"
@@ -407,6 +471,116 @@ def test_invite_link_redemptions_reports_status_and_deduplicates_users(monkeypat
     assert london["Unique redemptions"] == "1"
     assert buenos_aires["Link status (API)"] == "❌ Expired"
     assert misconfigured["Group / role check"] == "❌ Check configuration"
+    assert london["Source"] == "Meetup Pro"
+    assert london["Group / role check"] == "✅ Correct"
+    assert london["Redemptions / limit"] == "1 / 5000"
+    assert london["Remaining uses"] == "4999"
+    assert london["Unique redemptions"] == "1"
+    assert world_map_london["Source"] == "World Map"
+    assert world_map_london["Group / role check"] == "✅ Correct"
+    assert world_map_london["Unique redemptions"] == "1"
+    assert bad_world_map_london["Source"] == "World Map"
+    assert bad_world_map_london["Group / role check"] == "❌ Check configuration"
+
+
+def test_registered_invite_is_reported_and_counted_even_when_tracking_group_is_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = dt.datetime(2026, 10, 30, tzinfo=dt.UTC)
+    metadata = {
+        "world-map-key": {
+            "description": "World Map invite: London",
+            "url": "https://forum.ansible.com/invites/world-map-key",
+            "groups": {"meetup-attendee-london"},
+            "list_status": "pending",
+            "created_at": now,
+            "expires_at": now + dt.timedelta(days=10),
+            "max_redemptions_allowed": 5000,
+            "redemption_count": 1,
+            "expired": False,
+            "grants_admin": False,
+            "grants_moderator": False,
+        }
+    }
+    monkeypatch.setattr(
+        audit_attendees,
+        "run_data_explorer_query",
+        lambda *_args, **_kwargs: [
+            {
+                "invitee": "Alice",
+                "inviter": "gundalow",
+                "invite_key": "world-map-key",
+                "redeemed_at": now.isoformat(),
+                "account_created_at": now.isoformat(),
+            }
+        ],
+    )
+    monkeypatch.setattr(audit_attendees, "invite_metadata_by_key", lambda: metadata)
+
+    report = audit_attendees.invite_link_redemptions(["meetup-attendee-london"], now=now)
+
+    assert len(report.events) == 1
+    assert report.events[0].source == audit_attendees.WORLD_MAP_INVITE_SOURCE
+    assert report.users_by_source[audit_attendees.WORLD_MAP_INVITE_SOURCE]["meetup-attendee-london"] == {"alice"}
+    assert len(report.rows) == 1
+    assert report.rows[0]["Group / role check"] == "❌ Check configuration"
+
+
+def test_unregistered_legacy_invite_title_is_not_counted_as_source_redemption(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = dt.datetime(2026, 10, 30, tzinfo=dt.UTC)
+    metadata = {
+        "legacy-key": {
+            "description": "Join Ansible London (old configuration)",
+            "url": "https://forum.ansible.com/invites/legacy-key",
+            "groups": {"meetup-attendee-london", MIGRATED_GROUP_NAME},
+            "list_status": "pending",
+            "created_at": now,
+            "expires_at": now + dt.timedelta(days=10),
+            "max_redemptions_allowed": 5000,
+            "redemption_count": 1,
+            "expired": False,
+            "grants_admin": False,
+            "grants_moderator": False,
+        }
+    }
+    monkeypatch.setattr(
+        audit_attendees,
+        "run_data_explorer_query",
+        lambda *_args, **_kwargs: [
+            {
+                "invitee": "Alice",
+                "inviter": "gundalow",
+                "invite_key": "legacy-key",
+                "redeemed_at": now.isoformat(),
+                "account_created_at": now.isoformat(),
+            }
+        ],
+    )
+    monkeypatch.setattr(audit_attendees, "invite_metadata_by_key", lambda: metadata)
+
+    report = audit_attendees.invite_link_redemptions(["meetup-attendee-london"], now=now)
+
+    assert report.events == []
+    assert report.users_by_source[audit_attendees.MEETUP_PRO_INVITE_SOURCE]["meetup-attendee-london"] == set()
+    assert report.rows[0]["Group / role check"] == "❌ Check configuration"
+
+
+def test_unmatched_invite_row_reports_distinct_people_not_raw_redemption_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    records = [
+        {"invitee": "Alice", "inviter": "gundalow", "invite_key": "missing-key"},
+        {"invitee": "alice", "inviter": "gundalow", "invite_key": "missing-key"},
+    ]
+    monkeypatch.setattr(audit_attendees, "run_data_explorer_query", lambda *_args, **_kwargs: records)
+    monkeypatch.setattr(audit_attendees, "invite_metadata_by_key", lambda: {})
+
+    report = audit_attendees.invite_link_redemptions([])
+
+    assert report.rows[0]["Unique redemptions"] == "1"
+    assert report.timeline_issue is not None and "2 redemption row(s)" in report.timeline_issue
 
 
 def test_attendee_report_counts_cumulative_account_age_and_invite_percentage(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -425,6 +599,18 @@ def test_attendee_report_counts_cumulative_account_age_and_invite_percentage(mon
     rows = audit_attendees.build_report(
         list(memberships),
         {"alice", "charlie"},
+        invite_users_by_source={
+            audit_attendees.MEETUP_PRO_INVITE_SOURCE: {
+                "meetup-attendee-london": {"alice"},
+                "meetup-attendee-paris": {"alice", "charlie"},
+                "meetup-attendee-empty": set(),
+            },
+            audit_attendees.WORLD_MAP_INVITE_SOURCE: {
+                "meetup-attendee-london": {"alice"},
+                "meetup-attendee-paris": set(),
+                "meetup-attendee-empty": set(),
+            },
+        },
         now=now,
         members_by_group={**memberships, "unused-group": {"not-a-report-member"}},
         user_audit_by_username={username: {"created_at": value} for username, value in created.items()},
@@ -436,12 +622,54 @@ def test_attendee_report_counts_cumulative_account_age_and_invite_percentage(mon
     assert london["Accounts created in past 1 day(s)"] == "1"
     assert london["Accounts created in past 2 day(s)"] == "2"
     assert london["Accounts created in past 10 day(s)"] == "2"
-    assert london["Forum invite-link members (%)"] == "33.3%"
+    assert london["Meetup Pro invite-link members (%)"] == "33.3%"
+    assert london["World Map invite-link members"] == "1"
+    assert london["World Map invite-link members (%)"] == "33.3%"
     assert paris["Members"] == "2"
-    assert paris["Forum invite-link members"] == "2"
-    assert paris["Forum invite-link members (%)"] == "100.0%"
+    assert paris["Meetup Pro invite-link members"] == "2"
+    assert paris["Meetup Pro invite-link members (%)"] == "100.0%"
     assert empty["Members"] == "0"
-    assert empty["Forum invite-link members (%)"] == "N/A"
+    assert empty["Meetup Pro invite-link members (%)"] == "N/A"
+    assert empty["World Map invite-link members (%)"] == "N/A"
+
+
+def test_world_map_tracking_group_report_counts_current_redeemers() -> None:
+    row = audit_attendees.build_world_map_group_report({"alice", "bob", "charlie"}, {"alice", "ALICE", "unknown"})
+
+    assert row == {
+        "Tracking group": [WORLD_MAP_GROUP_NAME],
+        "Status": "✅ Provisioned",
+        "Members": "3",
+        "Members who redeemed a World Map invite": "1",
+        "World Map invite-link members (%)": "33.3%",
+    }
+
+
+def test_meetup_pro_comparison_splits_current_city_members_by_invite_source() -> None:
+    rows = generate_all.meetup_group_rows(
+        {"groups": [{"name": "Ansible London", "city": "London", "country": "UK", "members": 10}]},
+        ["meetup-attendee-london"],
+        {"meetup-attendee-london": {"alice", "bob"}},
+        {
+            audit_attendees.MEETUP_PRO_INVITE_SOURCE: {"meetup-attendee-london": {"alice"}},
+            audit_attendees.WORLD_MAP_INVITE_SOURCE: {"meetup-attendee-london": {"bob", "outside"}},
+        },
+    )
+
+    assert rows[0]["Current members who redeemed Meetup Pro city link"] == "1"
+    assert rows[0]["Current members who redeemed World Map city link"] == "1"
+
+
+def test_meetup_pro_comparison_matches_diacritic_city_names_to_registered_slugs() -> None:
+    rows = generate_all.meetup_group_rows(
+        {"groups": [{"name": "Ansible São Paulo", "city": "São Paulo", "country": "Brazil", "members": 4}]},
+        ["meetup-attendee-saopaulo"],
+        {"meetup-attendee-saopaulo": {"alice"}},
+        {audit_attendees.WORLD_MAP_INVITE_SOURCE: {"meetup-attendee-saopaulo": {"alice"}}},
+    )
+
+    assert rows[0]["Forum attendee group"] == "meetup-attendee-saopaulo"
+    assert rows[0]["Current members who redeemed World Map city link"] == "1"
 
 
 def test_attendee_badges_report_counts_awards_per_group() -> None:
@@ -640,14 +868,19 @@ def test_meetup_group_rows_match_registry_names_and_skip_non_city_groups() -> No
         "meetup-attendee-durham",
     ]
     members_by_group = {name: {name} for name in attendee_groups}
-    invite_users_by_group = {name: {name} for name in attendee_groups}
+    invite_users_by_source = {
+        "Meetup Pro": {name: {name} for name in attendee_groups},
+        "World Map": {},
+    }
 
-    rows = generate_all.meetup_group_rows(snapshot, attendee_groups, members_by_group, invite_users_by_group)
+    rows = generate_all.meetup_group_rows(snapshot, attendee_groups, members_by_group, invite_users_by_source)
     rows_by_name = {row["Meetup Pro group"]: row for row in rows}
 
     assert rows_by_name["Ansible Colombia"]["Forum attendee group"] == "meetup-attendee-medellin"
     assert rows_by_name["Ansible Benelux"]["Forum attendee group"] == "meetup-attendee-benelux"
     assert rows_by_name["Ansible RDU"]["Forum attendee group"] == "meetup-attendee-durham"
+    assert rows_by_name["Ansible Colombia"]["Current members who redeemed Meetup Pro city link"] == "1"
+    assert rows_by_name["Ansible Colombia"]["Current members who redeemed World Map city link"] == "0"
     assert "Ansible Virtual Meetups" not in rows_by_name
 
 
@@ -737,8 +970,10 @@ def test_generate_all_collects_before_writing_and_uses_shared_timestamp(
                 "Accounts created in past 4 day(s)": "0",
                 "Accounts created in past 5 day(s)": "0",
                 "Accounts created in past 10 day(s)": "0",
-                "Forum invite-link members": "1",
-                "Forum invite-link members (%)": "100.0%",
+                "Meetup Pro invite-link members": "1",
+                "Meetup Pro invite-link members (%)": "100.0%",
+                "World Map invite-link members": "1",
+                "World Map invite-link members (%)": "100.0%",
             }
         ]
 
@@ -761,6 +996,7 @@ def test_generate_all_collects_before_writing_and_uses_shared_timestamp(
     assert 'href="#organiser-security-status-review"' in content
     assert "Organiser security and status review" in content
     assert 'href="#migrated-attendees"' in content
+    assert 'href="#world-map-tracking-group"' in content
     assert 'href="#attendee-groups"' in content
     assert "Attendee groups and badges" in content
     assert 'href="#attendee-badges"' not in content

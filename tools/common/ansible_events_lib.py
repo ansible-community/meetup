@@ -5,9 +5,9 @@ import os
 import re
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urlencode, urljoin, urlparse
 
 # External request types are supplied by the `types-requests` development dependency.
 import requests  # type: ignore[reportMissingModuleSource]
@@ -62,7 +62,11 @@ ORGANISER_TEAM_PREFIX = "Ansible Meetup Organisers"
 ORGANISERS_GROUP_PREFIX = "meetup-organisers"
 INVITE_API_USERNAME = "gundalow"
 INVITE_LIST_STATUSES = ("pending", "expired")
+INVITE_EXPIRES_AT = "2035-05-01"
 MEETUP_INVITE_DESCRIPTION_PREFIX = "Join Ansible "
+WORLD_MAP_INVITE_DESCRIPTION_PREFIX = "World Map invite: "
+MEETUP_PRO_INVITE_SOURCE = "Meetup Pro"
+WORLD_MAP_INVITE_SOURCE = "World Map"
 BADGE_MEETUP_SPEAKER = 123
 BADGE_MEETUP_ORGANIZER = 124
 BADGE_MEETUP_ATTENDEE = 127
@@ -71,6 +75,7 @@ STAFF_TEAM_NAME = "Ansible Meetup Staff"
 GROUP_VISIBILITY_OWNERS_ONLY = 4
 GROUP_VISIBILITY_STAFF_ONLY = 3
 MIGRATED_GROUP_NAME = "meetup-migrated-attendees"
+WORLD_MAP_GROUP_NAME = "meetup-worldmap"
 CITY_SLUG_RE = re.compile(r"^[a-z]+$")
 ORGANIZERS_GROUP_RE = re.compile(r"^meetup-organisers-([a-z]+)$")
 MONTH_SLUGS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
@@ -221,30 +226,90 @@ def discourse_user_in_group(username: str, group_name: str) -> bool:
 
 def discourse_categories() -> list[dict[str, Any]]:
     """Fetch all visible Discourse categories, including nested subcategories."""
-    response = discourse_req("GET", "categories.json?include_subcategories=true")
-    category_list = response.get("category_list")
-    if not isinstance(category_list, dict):
-        raise ApiError("Discourse categories response is missing category_list")
-    roots = category_list.get("categories")
-    if not isinstance(roots, list):
-        raise ApiError("Discourse categories response is missing categories")
+    categories_by_id: dict[int, dict[str, Any]] = {}
+    child_ids_by_parent: dict[int, set[int]] = {}
+    expected_child_ids: dict[int, set[int]] = {}
+    parents_to_fetch: set[int] = set()
 
-    categories: list[dict[str, Any]] = []
-
-    def flatten(rows: list[Any]) -> None:
-        """Append categories and nested subcategories to the result list."""
+    def add_categories(rows: list[Any]) -> None:
+        """Index categories and enqueue parents whose children are incomplete."""
         for row in rows:
             if not isinstance(row, dict):
                 raise ApiError("Discourse categories response contains an invalid category")
-            categories.append(row)
+            category_id = row.get("id")
+            if not isinstance(category_id, int) or isinstance(category_id, bool) or category_id < 1:
+                raise ApiError("Discourse categories response contains a category without a valid ID")
+            categories_by_id.setdefault(category_id, row)
+            parent_id = row.get("parent_category_id")
+            if isinstance(parent_id, int) and not isinstance(parent_id, bool):
+                child_ids_by_parent.setdefault(parent_id, set()).add(category_id)
+
+            raw_expected = row.get("subcategory_ids")
+            if raw_expected is not None:
+                if not isinstance(raw_expected, list) or any(
+                    not isinstance(child_id, int) or isinstance(child_id, bool) or child_id < 1
+                    for child_id in raw_expected
+                ):
+                    raise ApiError(f"Discourse category {category_id} has invalid subcategory IDs")
+                expected = set(raw_expected)
+                expected_child_ids[category_id] = expected
+                if not expected.issubset(child_ids_by_parent.get(category_id, set())):
+                    parents_to_fetch.add(category_id)
+
             children = row.get("subcategory_list", row.get("subcategories", []))
             if children is not None:
                 if not isinstance(children, list):
                     raise ApiError("Discourse categories response contains invalid subcategories")
-                flatten(children)
+                add_categories(children)
 
-    flatten(roots)
-    return categories
+    def category_rows(response: Mapping[str, Any]) -> list[Any]:
+        """Extract a validated page of categories from a Discourse response."""
+        category_list = response.get("category_list")
+        if not isinstance(category_list, dict):
+            raise ApiError("Discourse categories response is missing category_list")
+        rows = category_list.get("categories")
+        if not isinstance(rows, list):
+            raise ApiError("Discourse categories response is missing categories")
+        return rows
+
+    def fetch_pages(*, parent_category_id: int | None = None) -> None:
+        """Read a category listing until its terminal empty page."""
+        page = 1
+        page_ids_seen: set[int] = set()
+        while True:
+            params: dict[str, str | int] = {"include_subcategories": "true"}
+            if page > 1:
+                params["page"] = page
+            if parent_category_id is not None:
+                params["parent_category_id"] = parent_category_id
+            response = discourse_req("GET", f"categories.json?{urlencode(params)}")
+            rows = category_rows(response)
+            if not rows:
+                break
+            for row in rows:
+                if not isinstance(row, dict):
+                    raise ApiError("Discourse categories response contains an invalid category")
+                category_id = row.get("id")
+                if not isinstance(category_id, int) or isinstance(category_id, bool) or category_id < 1:
+                    raise ApiError("Discourse categories response contains a category without a valid ID")
+                if category_id in page_ids_seen:
+                    raise ApiError("Discourse category pages overlapped; rerun provisioning")
+                page_ids_seen.add(category_id)
+            add_categories(rows)
+            page += 1
+
+    fetch_pages()
+    while parents_to_fetch:
+        parent_id = parents_to_fetch.pop()
+        if parent_id not in expected_child_ids:
+            continue
+        if expected_child_ids[parent_id].issubset(child_ids_by_parent.get(parent_id, set())):
+            continue
+        fetch_pages(parent_category_id=parent_id)
+        if not expected_child_ids[parent_id].issubset(child_ids_by_parent.get(parent_id, set())):
+            raise ApiError(f"Discourse category {parent_id} returned an incomplete subcategory list")
+
+    return list(categories_by_id.values())
 
 
 def discourse_city_category_id(city_name: str) -> int:
@@ -384,7 +449,9 @@ def discourse_req(
 def pretix_list_all(endpoint: str) -> list[dict[str, Any]]:
     """Fetch all results from a paginated Pretix list endpoint."""
     results: list[dict[str, Any]] = []
+    seen_record_ids: set[tuple[str, str]] = set()
     resp = pretix_req("GET", endpoint)
+    expected_count: int | None = None
     configured_url = urlparse(PRETIX_URL)
     api_base = urljoin(
         f"{PRETIX_URL.rstrip('/')}/",
@@ -411,17 +478,38 @@ def pretix_list_all(endpoint: str) -> list[dict[str, Any]]:
             raise ApiError("Pretix pagination URL is outside the configured organizer API")
         return resolved.geturl()
 
+    seen_next_urls: set[str] = set()
     while True:
         batch = resp.get("results")
         if not isinstance(batch, list) or any(not isinstance(item, dict) for item in batch):
             raise ApiError("Pretix list response contains invalid results")
+        for item in batch:
+            record_id = item.get("id")
+            if record_id is None:
+                continue
+            if isinstance(record_id, bool) or not isinstance(record_id, (int, str)):
+                raise ApiError("Pretix list response contains an invalid record ID")
+            identity = (type(record_id).__name__, str(record_id))
+            if identity in seen_record_ids:
+                raise ApiError("Pretix pagination returned a duplicate record; rerun the operation")
+            seen_record_ids.add(identity)
         results.extend(batch)
+        page_count = resp.get("count")
+        if page_count is not None:
+            if not isinstance(page_count, int) or isinstance(page_count, bool) or page_count < 0:
+                raise ApiError("Pretix list response contains an invalid count")
+            if expected_count is not None and page_count != expected_count:
+                raise ApiError("Pretix list count changed during pagination; rerun the operation")
+            expected_count = page_count
         next_url = resp.get("next")
         if next_url is None:
             break
         if not isinstance(next_url, str) or not next_url:
             raise ApiError("Pretix pagination returned an invalid next URL")
         page_url = checked_next_url(next_url)
+        if page_url in seen_next_urls:
+            raise ApiError("Pretix pagination returned a repeated next URL")
+        seen_next_urls.add(page_url)
         try:
             page_resp = PRETIX_CLIENT.request("GET", page_url)
             if page_resp.status_code != 200:
@@ -431,6 +519,8 @@ def pretix_list_all(endpoint: str) -> list[dict[str, Any]]:
                 raise ApiError("Pretix pagination returned non-object JSON")
         except (requests.RequestException, ValueError) as exc:
             raise ApiError("Pretix pagination request failed") from exc
+    if expected_count is not None and len(results) != expected_count:
+        raise ApiError(f"Pretix pagination returned {len(results)} of {expected_count} records")
     return results
 
 

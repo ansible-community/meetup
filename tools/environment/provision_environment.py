@@ -8,8 +8,11 @@ as new cities are added to the CITIES registry.
 from __future__ import annotations
 
 import argparse
+import fcntl
 from collections.abc import Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from tools.common.cities import CITIES, CityInfo, sort_cities
@@ -26,6 +29,10 @@ from tools.common.ansible_events_lib import (
     EVENTS_FORUM_URL,
     MIGRATED_GROUP_NAME,
     MEETUP_INVITE_DESCRIPTION_PREFIX,
+    MEETUP_PRO_INVITE_SOURCE,
+    WORLD_MAP_GROUP_NAME,
+    WORLD_MAP_INVITE_SOURCE,
+    WORLD_MAP_INVITE_DESCRIPTION_PREFIX,
     ORGANIZERS_GROUP_RE,
     ORGANISERS_GROUP_PREFIX,
     ORGANISER_PERMISSIONS,
@@ -35,6 +42,7 @@ from tools.common.ansible_events_lib import (
     GROUP_VISIBILITY_OWNERS_ONLY,
     GROUP_VISIBILITY_STAFF_ONLY,
     INVITE_API_USERNAME,
+    INVITE_EXPIRES_AT,
     PRIVACY_POLICY_URL,
     TEMPLATE_SLUG,
     discourse_req,
@@ -50,7 +58,6 @@ CATEGORY_PERMISSION_FULL = 1
 CATEGORY_PERMISSION_CREATE_POST = 2
 INVITE_PENDING_ENDPOINT = f"u/{INVITE_API_USERNAME}/invited/pending.json"
 INVITE_MAX_REDEMPTIONS = 5_000
-INVITE_EXPIRES_AT = "2030-01-01"
 _LOG_INDENT = 0
 _LOG_SCOPE: str | None = None
 
@@ -165,13 +172,40 @@ def build_city_forum_plans() -> list[CityForumPlan]:
     return [CityForumPlan(city=city) for city in sort_cities(CITIES)]
 
 
-def pending_invites_by_description(response: Mapping[str, Any]) -> set[tuple[str, frozenset[str]]]:
+def tracking_group_settings(name: str, full_name: str, description: str) -> dict[str, Any]:
+    """Build private settings for an invite-managed source tracking group."""
+    return {
+        "name": name,
+        "full_name": full_name,
+        "bio_raw": description,
+        "visibility_level": GROUP_VISIBILITY_STAFF_ONLY,
+        "members_visibility_level": GROUP_VISIBILITY_STAFF_ONLY,
+        "public_admission": False,
+        "allow_membership_requests": False,
+        "automatic_membership_email_domains": "",
+    }
+
+
+def world_map_group_settings() -> dict[str, Any]:
+    """Build the staff-only settings for the World Map source tracking group."""
+    return tracking_group_settings(
+        WORLD_MAP_GROUP_NAME,
+        "Ansible Meetup - Joined via World Map",
+        (
+            "People who joined a city attendee group through the Ansible Meetup World Map.\n\n"
+            "This staff-only group is used to track World Map invite redemptions. "
+            "Membership is managed automatically via invite links."
+        ),
+    )
+
+
+def pending_invites_by_description(response: Mapping[str, Any]) -> list[tuple[str, frozenset[str]]]:
     """Validate pending invite data and return each description with its groups."""
     invites = response.get("invites")
     if not isinstance(invites, list):
         raise ApiError("Discourse pending invites response is missing an invites list")
 
-    invite_targets: set[tuple[str, frozenset[str]]] = set()
+    invite_targets: list[tuple[str, frozenset[str]]] = []
     for index, invite in enumerate(invites):
         if not isinstance(invite, dict):
             raise ApiError(f"Discourse pending invites response contains an invalid invite at index {index}")
@@ -184,27 +218,136 @@ def pending_invites_by_description(response: Mapping[str, Any]) -> set[tuple[str
             if not isinstance(group, dict) or not isinstance(group.get("name"), str):
                 raise ApiError(f"Discourse pending invite at index {index} contains an invalid group")
             group_names.add(group["name"])
-        invite_targets.add((description, frozenset(group_names)))
+        invite_targets.append((description, frozenset(group_names)))
     return invite_targets
 
 
+def fetch_all_pending_invite_targets() -> list[tuple[str, frozenset[str]]]:
+    """Fetch every pending invite page; never reconcile from a partial list."""
+    registered_descriptions = {
+        description
+        for city in CITIES
+        for description in (
+            f"{MEETUP_INVITE_DESCRIPTION_PREFIX}{city.city}",
+            f"{WORLD_MAP_INVITE_DESCRIPTION_PREFIX}{city.city}",
+        )
+    }
+    offset = 0
+    pending_count: int | None = None
+    invite_targets: list[tuple[str, frozenset[str]]] = []
+    seen_invite_ids: set[int] = set()
+
+    while True:
+        endpoint = INVITE_PENDING_ENDPOINT if offset == 0 else f"{INVITE_PENDING_ENDPOINT}?offset={offset}"
+        response = discourse_req("GET", endpoint, run_as=INVITE_API_USERNAME)
+        if response.get("error") or response.get("can_see_invite_details") is not True:
+            raise ApiError("Discourse did not allow access to the complete pending invite list")
+        page_targets = pending_invites_by_description(response)
+        counts = response.get("counts")
+        if not isinstance(counts, Mapping):
+            raise ApiError("Discourse pending invites response is missing its pending count")
+        page_pending_count = counts.get("pending")
+        if not isinstance(page_pending_count, int) or isinstance(page_pending_count, bool) or page_pending_count < 0:
+            raise ApiError("Discourse pending invites response has an invalid pending count")
+        if pending_count is not None and page_pending_count != pending_count:
+            raise ApiError("Discourse pending invite count changed during pagination; rerun provisioning")
+        pending_count = page_pending_count
+
+        raw_invites = response["invites"]
+        for index, invite in enumerate(raw_invites):
+            invite_id = invite.get("id")
+            if not isinstance(invite_id, int) or isinstance(invite_id, bool) or invite_id <= 0:
+                raise ApiError(f"Discourse pending invite at index {index} has an invalid ID")
+            if invite_id in seen_invite_ids:
+                raise ApiError("Discourse pending invite pages overlapped; rerun provisioning")
+            seen_invite_ids.add(invite_id)
+            if invite.get("description") in registered_descriptions and (invite.get("email") or invite.get("domain")):
+                raise ApiError("A registered attendee invite title is attached to an email or domain invite")
+
+        if not page_targets and (pending_count is None or offset < pending_count):
+            raise ApiError("Discourse pending invites pagination ended before all pending invites were read")
+
+        invite_targets.extend(page_targets)
+        offset += len(page_targets)
+        if pending_count is None or offset >= pending_count:
+            break
+
+    if pending_count is not None and len(invite_targets) != pending_count:
+        raise ApiError(
+            f"Discourse pending invites returned {len(invite_targets)} of {pending_count} records; rerun provisioning"
+        )
+    return invite_targets
+
+
+@contextmanager
+def attendee_invite_provision_lock():
+    """Serialize invite reconciliation runs using this checkout."""
+    lock_dir = Path(__file__).resolve().parents[2] / "tmp"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = lock_dir / "attendee-invite-provision.lock"
+    with lock_path.open("a", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
 def reconcile_attendee_invites() -> None:
-    """Create missing city invite links for attendee and migration groups."""
+    """Reconcile separate city invites for Meetup Pro and World Map sources."""
+    with attendee_invite_provision_lock():
+        _reconcile_attendee_invites_locked()
+
+
+def _reconcile_attendee_invites_locked() -> None:
+    """Validate all invite descriptions before creating any missing links."""
     set_log_scope("Global")
     log_detail("Reconciling attendee invites...")
-    response = discourse_req("GET", INVITE_PENDING_ENDPOINT, run_as=INVITE_API_USERNAME)
-    invite_targets = pending_invites_by_description(response)
-
+    invite_targets = fetch_all_pending_invite_targets()
+    desired_invites: list[tuple[str, tuple[str, str], str, str]] = []
     for city in sort_cities(CITIES):
-        description = f"{MEETUP_INVITE_DESCRIPTION_PREFIX}{city.city}"
-        target_groups = (city.attendee_group, MIGRATED_GROUP_NAME)
-        if any(
-            invite_description == description and set(target_groups).issubset(group_names)
-            for invite_description, group_names in invite_targets
-        ):
-            set_log_scope(city.city)
-            log_detail("✅ Invite already exists")
-            continue
+        desired_invites.extend(
+            [
+                (
+                    f"{MEETUP_INVITE_DESCRIPTION_PREFIX}{city.city}",
+                    (city.attendee_group, MIGRATED_GROUP_NAME),
+                    MEETUP_PRO_INVITE_SOURCE,
+                    city.city,
+                ),
+                (
+                    f"{WORLD_MAP_INVITE_DESCRIPTION_PREFIX}{city.city}",
+                    (city.attendee_group, WORLD_MAP_GROUP_NAME),
+                    WORLD_MAP_INVITE_SOURCE,
+                    city.city,
+                ),
+            ]
+        )
+
+    missing_invites: list[tuple[str, tuple[str, str], str, str]] = []
+    for description, target_groups, source, city_name in desired_invites:
+        same_description = [
+            group_names for invite_description, group_names in invite_targets if invite_description == description
+        ]
+        if len(same_description) > 1:
+            raise ApiError(
+                f"Found {len(same_description)} duplicate pending {source} invites named {description!r}; "
+                "resolve duplicates before provisioning"
+            )
+
+        if same_description:
+            existing_groups = same_description[0]
+            if existing_groups != frozenset(target_groups):
+                raise ApiError(
+                    f"Pending {source} invite {description!r} has unexpected or duplicate group settings; "
+                    "resolve it before provisioning"
+                )
+            set_log_scope(city_name)
+            log_detail("✅ %s invite already exists", source)
+        else:
+            missing_invites.append((description, target_groups, source, city_name))
+
+    for description, target_groups, source, city_name in missing_invites:
+        set_log_scope(city_name)
 
         payload = {
             "skip_email": True,
@@ -214,8 +357,10 @@ def reconcile_attendee_invites() -> None:
             "expires_at": INVITE_EXPIRES_AT,
         }
         created = discourse_req("POST", "invites.json", payload, run_as=INVITE_API_USERNAME)
-        set_log_scope(city.city)
-        log_detail("🟡 Created invite: %s", created.get("link", "link unavailable"))
+        invite_url = created.get("link")
+        link_for_log = invite_url if isinstance(invite_url, str) else "link unavailable"
+        log_detail("🟡 Created %s invite: %s", source, link_for_log)
+        invite_targets.append((description, frozenset(target_groups)))
 
 
 def list_discourse_groups() -> list[dict]:
@@ -229,6 +374,9 @@ def list_discourse_groups() -> list[dict]:
             canonical lowercase city-slug format.
     """
     groups: list[dict] = []
+    seen_names: set[str] = set()
+    expected_total: int | None = None
+    total_seen = 0
     page = 0
     while True:
         # The admin endpoint handles group creation but does not return a JSON
@@ -239,10 +387,22 @@ def list_discourse_groups() -> list[dict]:
             raise ApiError("Discourse groups response is missing groups")
         if any(not isinstance(group, dict) for group in batch):
             raise ApiError("Discourse groups response contains an invalid group")
+        total = response.get("total_rows_groups")
+        if total is not None:
+            if not isinstance(total, int) or isinstance(total, bool) or total < 0:
+                raise ApiError("Discourse groups response contains an invalid total")
+            if expected_total is not None and total != expected_total:
+                raise ApiError("Discourse group count changed during pagination; rerun provisioning")
+            expected_total = total
         for group in batch:
             name = group.get("name")
             if not isinstance(name, str):
-                continue
+                raise ApiError("Discourse groups response contains a group without a name")
+            folded_name = name.casefold()
+            if folded_name in seen_names:
+                raise ApiError("Discourse group pages overlapped; rerun provisioning")
+            seen_names.add(folded_name)
+            total_seen += 1
             if name.casefold().startswith(ORGANISERS_GROUP_PREFIX.casefold()) and not ORGANIZERS_GROUP_RE.fullmatch(
                 name
             ):
@@ -250,6 +410,12 @@ def list_discourse_groups() -> list[dict]:
             if "meetup" in name.casefold():
                 groups.append(group)
         if not batch:
+            if expected_total is not None and total_seen != expected_total:
+                raise ApiError(f"Discourse groups response returned {total_seen} of {expected_total} records")
+            return groups
+        if expected_total is not None and total_seen >= expected_total:
+            if total_seen != expected_total:
+                raise ApiError(f"Discourse groups response returned {total_seen} of {expected_total} records")
             return groups
         page += 1
 
@@ -821,7 +987,7 @@ def reconcile_discourse_group(
         raise ApiError(f"Discourse group {name!r} did not reconcile to the requested settings")
 
     if require_no_owners and (not isinstance(owners, list) or owners):
-        raise ApiError(f"Discourse organiser group {name!r} must have no group owners")
+        raise ApiError(f"Discourse group {name!r} must have no group owners")
     log_resource_status(
         name,
         {field: value for field, value in desired.items() if field in GROUP_RECONCILE_FIELDS},
@@ -1072,20 +1238,37 @@ def reconcile_discourse_environment(groups_by_name: dict[str, dict[str, Any]]) -
     plans = build_city_forum_plans()
 
     set_log_scope("Global")
-    migrated_settings = {
-        "name": MIGRATED_GROUP_NAME,
-        "full_name": "Ansible Meetup - Migrated from Meetup Pro",
-        "bio_raw": (
+    # Reconcile global tracking groups before any city-specific groups or invites.
+    world_map_settings = world_map_group_settings()
+    world_map_created = WORLD_MAP_GROUP_NAME not in groups_by_name
+    world_map_id = ensure_group_exists(WORLD_MAP_GROUP_NAME, world_map_settings, groups_by_name)
+    reconcile_discourse_group(
+        WORLD_MAP_GROUP_NAME,
+        world_map_id,
+        world_map_settings,
+        require_no_owners=True,
+        created=world_map_created,
+    )
+
+    migrated_settings = tracking_group_settings(
+        MIGRATED_GROUP_NAME,
+        "Ansible Meetup - Migrated from Meetup Pro",
+        (
             "People who have migrated from Meetup Pro (meetup.com/pro/ansible) "
             "to the community-owned meetup platform.\n\n"
             "This group is used for tracking migration progress. "
             "Membership is managed automatically via invite links."
         ),
-        "visibility_level": 3,
-    }
+    )
     migrated_created = MIGRATED_GROUP_NAME not in groups_by_name
     migrated_id = ensure_group_exists(MIGRATED_GROUP_NAME, migrated_settings, groups_by_name)
-    reconcile_discourse_group(MIGRATED_GROUP_NAME, migrated_id, migrated_settings, created=migrated_created)
+    reconcile_discourse_group(
+        MIGRATED_GROUP_NAME,
+        migrated_id,
+        migrated_settings,
+        require_no_owners=True,
+        created=migrated_created,
+    )
 
     for plan in plans:
         plan.organiser_group_created = plan.organiser_group_name not in groups_by_name

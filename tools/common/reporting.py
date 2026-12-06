@@ -8,7 +8,7 @@ import os
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Any
 from urllib.parse import quote, urlencode
 
@@ -125,13 +125,35 @@ def run_data_explorer_query(query_id: int, required_columns: Iterable[str]) -> l
 def list_discourse_groups() -> list[dict[str, Any]]:
     """Fetch all pages from the Discourse group directory."""
     groups: list[dict[str, Any]] = []
+    seen_group_names: set[str] = set()
+    expected_total: int | None = None
     page = 0
     while True:
         endpoint = "groups.json"
         data = discourse_get_json(endpoint, page=page)
         batch = response_records(data, "groups", endpoint)
+        total = data.get("total_rows_groups")
+        if total is not None:
+            if not isinstance(total, int) or isinstance(total, bool) or total < 0:
+                raise ApiError("Discourse group listing returned an invalid total")
+            if expected_total is not None and total != expected_total:
+                raise ApiError("Discourse group count changed during pagination; rerun the report")
+            expected_total = total
+        for group in batch:
+            name = group.get("name")
+            if not isinstance(name, str) or not name:
+                raise ApiError("Discourse group listing contains a group without a name")
+            if name.casefold() in seen_group_names:
+                raise ApiError("Discourse group pages overlapped; rerun the report")
+            seen_group_names.add(name.casefold())
         groups.extend(batch)
         if not batch:
+            if expected_total is not None and len(groups) != expected_total:
+                raise ApiError(f"Discourse group listing returned {len(groups)} of {expected_total} groups")
+            return groups
+        if expected_total is not None and len(groups) >= expected_total:
+            if len(groups) != expected_total:
+                raise ApiError(f"Discourse group listing returned {len(groups)} of {expected_total} groups")
             return groups
         page += 1
 
@@ -139,21 +161,46 @@ def list_discourse_groups() -> list[dict[str, Any]]:
 def group_member_usernames(group_name: str) -> set[str]:
     """Return every username in a group, following offset pagination."""
     usernames: set[str] = set()
+    seen_usernames: set[str] = set()
     offset = 0
+    expected_total: int | None = None
     while True:
         endpoint = f"groups/{quote(group_name, safe='')}/members.json"
         data = discourse_get_json(endpoint, offset=offset, limit=GROUP_MEMBERS_PAGE_SIZE)
         batch = response_records(data, "members", endpoint)
+        meta = data.get("meta")
+        if not isinstance(meta, Mapping):
+            raise ApiError(f"Discourse group {group_name!r} response is missing pagination metadata")
+        total = meta.get("total")
+        page_offset = meta.get("offset")
+        page_limit = meta.get("limit")
+        if not isinstance(total, int) or isinstance(total, bool) or total < 0:
+            raise ApiError(f"Discourse group {group_name!r} response has an invalid member count")
+        if page_offset != offset or not isinstance(page_limit, int) or isinstance(page_limit, bool) or page_limit < 1:
+            raise ApiError(f"Discourse group {group_name!r} response has invalid pagination metadata")
+        if expected_total is not None and total != expected_total:
+            raise ApiError(f"Discourse group {group_name!r} membership changed during pagination; rerun the report")
+        expected_total = total
+
         page_usernames: list[str] = []
         for member in batch:
             username = member.get("username")
             if not isinstance(username, str) or not username:
                 raise ApiError(f"Discourse group {group_name!r} returned a member without a username")
+            username_key = username.casefold()
+            if username_key in seen_usernames:
+                raise ApiError(f"Discourse group {group_name!r} pagination returned duplicate members")
+            seen_usernames.add(username_key)
             page_usernames.append(username)
         usernames.update(page_usernames)
-        if len(batch) < GROUP_MEMBERS_PAGE_SIZE:
-            return usernames
-        offset += GROUP_MEMBERS_PAGE_SIZE
+        offset += len(batch)
+        if offset >= expected_total:
+            break
+        if not batch:
+            raise ApiError(f"Discourse group {group_name!r} pagination ended before all members were read")
+    if len(usernames) != expected_total:
+        raise ApiError(f"Discourse group {group_name!r} returned {len(usernames)} of {expected_total} members")
+    return usernames
 
 
 def group_members_by_name(group_names: Iterable[str]) -> dict[str, set[str]]:
@@ -301,8 +348,9 @@ def render_html_report(
     generated_at: dt.datetime,
     overview_html: str = "",
     top_sections: list[ReportSection] | None = None,
+    reading_notes: list[str] | None = None,
 ) -> str:
-    """Render report sections with an optional overview and sections before the contents list."""
+    """Render report sections with optional overview, reading notes, and top sections."""
     generated_display = generated_at.astimezone(dt.UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
     all_sections = [*(top_sections or []), *sections]
     toc = "\n".join(
@@ -311,6 +359,14 @@ def render_html_report(
     )
     rendered_sections = "\n".join(_render_section(section) for section in sections)
     rendered_top_sections = "\n".join(_render_section(section) for section in (top_sections or []))
+    reading_notes_html = (
+        '<section class="report-reading-guide" aria-labelledby="report-reading-guide-title">'
+        '<h2 id="report-reading-guide-title">How to read this report</h2><ul>'
+        + "".join(f"<li>{html.escape(note)}</li>" for note in reading_notes)
+        + "</ul></section>"
+        if reading_notes
+        else ""
+    )
 
     return f"""<!doctype html>
 <html lang="en">
@@ -344,6 +400,10 @@ def render_html_report(
     .heading-anchor:hover {{ background: #eef0f2; color: #111827; }}
     .heading-anchor:focus-visible {{ outline: 2px solid #2563eb; outline-offset: 2px; }}
     .report-generated, .section-description {{ color: #4b5563; margin: .25rem 0 1rem; }}
+    .report-reading-guide {{ background: #f8f9fa; border: 1px solid #d5d8dc;
+                             border-radius: .4rem; margin: 1rem 0 1.5rem; padding: .25rem 1rem; }}
+    .report-reading-guide h2 {{ margin-bottom: .35rem; }}
+    .report-reading-guide ul {{ margin-top: .25rem; }}
     .progress-overview {{ margin: 1.5rem 0; }}
     .metric-grid {{ display: grid; gap: .75rem; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); }}
     .metric-card {{ background: #f8f9fa; border: 1px solid #d5d8dc; border-radius: .5rem; padding: .9rem 1rem; }}
@@ -360,9 +420,13 @@ def render_html_report(
     .daily-chart {{ display: block; max-width: none; }}
     .daily-chart text {{ fill: #4b5563; font: 12px system-ui, sans-serif; }}
     .daily-chart .grid-line {{ stroke: #d1d5db; stroke-width: 1; }}
-    .series-new {{ fill: #2563eb; }}
-    .series-existing {{ fill: #16a34a; }}
-    .series-unknown {{ fill: #9ca3af; }}
+    .series-meetup-pro-new {{ fill: #2563eb; }}
+    .series-meetup-pro-existing {{ fill: #16a34a; }}
+    .series-meetup-pro-unknown {{ fill: #6b7280; }}
+    .series-world-map-new {{ fill: url(#world-map-new); }}
+    .series-world-map-existing {{ fill: url(#world-map-existing); }}
+    .series-world-map-unknown {{ fill: url(#world-map-unknown); }}
+    .world-map-hatch {{ fill: none; stroke: #fff; stroke-opacity: .9; stroke-width: 1.25; }}
     .series-cumulative {{ fill: none; pointer-events: none; stroke: #dc2626; stroke-width: 2.5; }}
     .cumulative-axis {{ stroke: #dc2626; stroke-width: 1; }}
     .cumulative-axis-label {{ fill: #dc2626 !important; }}
@@ -373,9 +437,15 @@ def render_html_report(
     .legend-toggle:focus-visible {{ outline: 2px solid #2563eb; outline-offset: 2px; }}
     .legend-toggle[aria-pressed="false"] {{ opacity: .5; text-decoration: line-through; }}
     .legend-swatch {{ border-radius: .15rem; display: inline-block; height: .8rem; width: .8rem; }}
-    .legend-swatch.series-new {{ background-color: #2563eb; }}
-    .legend-swatch.series-existing {{ background-color: #16a34a; }}
-    .legend-swatch.series-unknown {{ background-color: #9ca3af; }}
+    .legend-swatch.series-meetup-pro-new {{ background-color: #2563eb; }}
+    .legend-swatch.series-meetup-pro-existing {{ background-color: #16a34a; }}
+    .legend-swatch.series-meetup-pro-unknown {{ background-color: #6b7280; }}
+    .legend-swatch.series-world-map-new {{ background-color: #2563eb;
+      background-image: repeating-linear-gradient(135deg, #fff 0, #fff 1px, transparent 1px, transparent 4px); }}
+    .legend-swatch.series-world-map-existing {{ background-color: #16a34a;
+      background-image: repeating-linear-gradient(135deg, #fff 0, #fff 1px, transparent 1px, transparent 4px); }}
+    .legend-swatch.series-world-map-unknown {{ background-color: #6b7280;
+      background-image: repeating-linear-gradient(135deg, #fff 0, #fff 1px, transparent 1px, transparent 4px); }}
     .legend-swatch.series-cumulative {{ background: transparent; border-radius: 0;
                                         border-top: 2px solid #dc2626; height: 0; width: 1rem; }}
     .chart-tooltip {{ background: #fff; border: 1px solid #9ca3af; border-radius: .35rem;
@@ -396,6 +466,7 @@ def render_html_report(
     <h2 id="contents-heading">Contents</h2>
     <ul>{toc}</ul>
   </nav>
+  {reading_notes_html}
   {rendered_sections}
   <footer><p>Generated {html.escape(generated_display)}</p></footer>
   <script>

@@ -4,6 +4,8 @@
 
 Use the approved Meetup Pro migration invite links to invite existing members to the new Forum community. Explain that future event information and discussion will be on the Ansible Forum and registration will use Pretix.
 
+This guide covers only Meetup Pro migration links, named `Join Ansible {city}`. They add the city attendee group and `meetup-migrated-attendees`. The separate World Map links are named `World Map invite: {city}`; they add the same city attendee group and `meetup-worldmap` instead. The World Map description starts with a distinct source marker. Do not use World Map links for migration outreach or count their redemptions as Meetup Pro migrations. The combined report labels each source separately.
+
 ## Distribution and tracking
 
 1. Confirm the city and migration invite link with the Community Team.
@@ -24,7 +26,7 @@ The pilot has been exercised with an existing Forum user and a new Forum account
 
 1. Choose one test email address for a new Forum account and one existing Forum account that is not staff and has not redeemed either city link. Make sure the existing account can sign in and does not already belong to either migration target group.
 2. Record the test account usernames, city, test time, link description, and whether the link is a staging or production link in the migration record. Keep email addresses out of broadly shared reports.
-3. Capture a baseline report and group member counts. Confirm the Buenos Aires link is configured for exactly `meetup-attendee-buenosaires` plus `meetup-migrated-attendees`; confirm London uses exactly `meetup-attendee-london` plus `meetup-migrated-attendees`. Both should show active API state, future expiry, remaining uses, and passing group/role checks.
+3. Capture a baseline report and group member counts. Confirm the Buenos Aires migration link is configured for exactly `meetup-attendee-buenosaires` plus `meetup-migrated-attendees`; confirm London uses exactly `meetup-attendee-london` plus `meetup-migrated-attendees`. Both should show source `Meetup Pro`, active API state, future expiry, remaining uses, and passing group/role checks.
 4. Open each link in a private browser window without submitting anything. Confirm it shows the Forum invite/signup page for the expected invitation and has no expired, invalid, or unavailable message. A link that fails this step must not be distributed, even if the report says “Active (API)”.
 
 ### Test the new-account path
