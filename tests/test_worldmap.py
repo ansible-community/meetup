@@ -2,16 +2,51 @@ from __future__ import annotations
 
 import json
 import re
+import datetime as dt
+from pathlib import Path
+
 import pytest
 
-from tools.common.ansible_event_cities import CITIES, CityInfo
+from tools.common.ansible_events_lib import (
+    ApiError,
+    INVITE_API_USERNAME,
+    WORLD_MAP_GROUP_NAME,
+    WORLD_MAP_INVITE_DESCRIPTION_PREFIX,
+    normalize_discourse_invite_url,
+)
+from tools.common.cities import ARCHIVED_CITIES, CITIES, CityInfo
+from tools.website import generate_worldmap
 from tools.website.generate_worldmap import MAP_MARKER_COLOR, OUTPUT, normalise_region, render_page
 
+TEST_CITY = next(city for city in CITIES if city.slug == "london")
+FIXED_NOW = dt.datetime(2026, 12, 6, tzinfo=dt.UTC)
 
-def test_registry_has_coordinates_for_every_location() -> None:
-    assert CITIES
-    assert all(city.latitude is not None and city.longitude is not None for city in CITIES)
-    assert all(-90 <= city.latitude <= 90 and -180 <= city.longitude <= 180 for city in CITIES)  # type: ignore[operator]
+
+def make_invite(city: CityInfo, invite_id: int, **changes: object) -> dict[str, object]:
+    """Create a pending World Map invite fixture for one canonical city."""
+    invite: dict[str, object] = {
+        "id": invite_id,
+        "description": f"{WORLD_MAP_INVITE_DESCRIPTION_PREFIX}{city.city}",
+        "groups": [{"name": city.attendee_group}, {"name": WORLD_MAP_GROUP_NAME}],
+        "expires_at": "2035-05-01T00:00:00Z",
+        "max_redemptions_allowed": 5_000,
+        "redemption_count": 4,
+        "expired": False,
+        "grants_admin": False,
+        "grants_moderator": False,
+        "link": f"/invites/worldmap-{city.slug}",
+    }
+    invite.update(changes)
+    return invite
+
+
+def pending_response(invites: list[dict[str, object]], count: int | None = None) -> dict[str, object]:
+    """Create a complete pending invite response page."""
+    return {
+        "can_see_invite_details": True,
+        "counts": {"pending": len(invites) if count is None else count},
+        "invites": invites,
+    }
 
 
 @pytest.mark.parametrize(
@@ -28,24 +63,10 @@ def test_ambiguous_location_coordinates_are_in_the_expected_region(
     latitude_range: tuple[float, float],
     longitude_range: tuple[float, float],
 ) -> None:
-    city = next(city for city in CITIES if city.slug == slug)
+    city = next(city for city in CITIES + ARCHIVED_CITIES if city.slug == slug)
     assert city.latitude is not None and city.longitude is not None
     assert latitude_range[0] < city.latitude < latitude_range[1]
     assert longitude_range[0] < city.longitude < longitude_range[1]
-
-
-def test_city_coordinates_must_be_a_pair() -> None:
-    with pytest.raises(ValueError, match="both latitude and longitude"):
-        CityInfo("Europe", "UK", "london", "London", "Europe/London", latitude=51.5)
-
-
-@pytest.mark.parametrize(
-    ("latitude", "longitude"),
-    [(91, 0), (-91, 0), (0, 181), (0, -181), (float("nan"), 0), (0, float("inf"))],
-)
-def test_city_coordinates_must_be_finite_and_in_range(latitude: float, longitude: float) -> None:
-    with pytest.raises(ValueError, match="Invalid (latitude|longitude)"):
-        CityInfo("Europe", "UK", "london", "London", "Europe/London", latitude, longitude)
 
 
 @pytest.mark.parametrize(
@@ -72,6 +93,7 @@ def test_rendered_page_uses_ansible_theme_and_map_controls() -> None:
                 "timezone": "Europe/London",
                 "lat": 51.5,
                 "lon": -0.1,
+                "invite_url": "https://forum.ansible.com/invites/worldmap-london",
             }
         ],
         "2026-11-06 10:00 UTC",
@@ -81,6 +103,8 @@ def test_rendered_page_uses_ansible_theme_and_map_controls() -> None:
     data = json.loads(match.group(1))
     assert data["locations"][0]["city"] == "<script>alert(1)</script>"
     assert data["locations"][0]["timezone"] == "Europe/London"
+    assert data["locations"][0]["invite_url"] == "https://forum.ansible.com/invites/worldmap-london"
+    assert "generated_at" not in data
     assert r"\u003cscript\u003e" in match.group(1)
     assert "events" not in data
     assert "maplibre-gl@^5" in page
@@ -102,6 +126,11 @@ def test_rendered_page_uses_ansible_theme_and_map_controls() -> None:
     assert "value.normalize('NFD')" in page
     assert "location.slug" in page
     assert "function searchMatches(location, query)" in page
+    assert "link.href = location.invite_url;" in page
+    assert "card.append(select, createJoinLink(location));" in page
+    assert "popup.append(city, country, createJoinLink(location));" in page
+    assert "link.setAttribute('aria-label', `Join the ${location.city} community`);" in page
+    assert "link.rel = 'noopener noreferrer';" in page
     assert ".maplibregl-popup-content { color: var(--ink) !important; background: var(--surface) !important;" in page
     assert "America/Argentina/Buenos_Aires" not in page
     assert "https://luma.com/ansible-community" in page
@@ -128,5 +157,208 @@ def test_rendered_page_uses_ansible_theme_and_map_controls() -> None:
     assert "colorScheme.addEventListener('change'" in page
     assert "map.setStyle(nextStyle, {diff: false})" in page
     assert "map.on('style.load', addMeetupLayers)" in page
+    assert "if (typeof maplibregl === 'undefined')" in page
+    assert "The interactive map is unavailable. Search or browse the locations below." in page
+    assert "mapStyles.href = 'https://unpkg.com/maplibre-gl@^5/dist/maplibre-gl.css';" in page
+    assert "mapStyles.addEventListener('load', startMap" in page
+    assert "mapStyles.addEventListener('error'" in page
+    assert '<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@^5/dist/maplibre-gl.css">' not in page
+    assert (
+        '<script id="maplibre-script" defer src="https://unpkg.com/maplibre-gl@^5/dist/maplibre-gl.js"></script>'
+        in page
+    )
+    assert page.index("renderLocations();\nconst maplibreScript") < page.index(
+        "maplibreScript.addEventListener('load', initializeMap"
+    )
+    assert "maplibreScript.addEventListener('error', initializeMap" in page
+    assert "const source = map?.getSource('meetup-locations');" in page
     assert "tile.openstreetmap.org" not in page
     assert "OpenMapTiles" in page and "OpenStreetMap contributors" in page
+
+
+def test_fetches_complete_paginated_pending_invites_for_every_active_city(monkeypatch: pytest.MonkeyPatch) -> None:
+    invites = [make_invite(city, index + 1) for index, city in enumerate(CITIES)]
+    invites.extend(
+        [
+            {
+                "id": len(invites) + 1,
+                "description": f"Join Ansible {TEST_CITY.city}",
+            },
+            {
+                "id": len(invites) + 2,
+                "description": f"{WORLD_MAP_INVITE_DESCRIPTION_PREFIX}{TEST_CITY.city} (old)",
+            },
+        ]
+    )
+    split = len(invites) // 2
+    calls: list[tuple[str, str | None, int]] = []
+
+    def get_page(endpoint: str, *, run_as: str | None = None, offset: int = 0) -> dict[str, object]:
+        calls.append((endpoint, run_as, offset))
+        rows = invites[:split] if offset == 0 else invites[split:]
+        return pending_response(rows, len(invites))
+
+    monkeypatch.setattr(generate_worldmap, "discourse_get_json", get_page)
+
+    urls = generate_worldmap.fetch_world_map_invite_urls(CITIES, now=FIXED_NOW)
+
+    assert len(urls) == len(CITIES)
+    assert urls[TEST_CITY.slug] == f"https://forum.ansible.com/invites/worldmap-{TEST_CITY.slug}"
+    assert calls == [
+        (f"u/{INVITE_API_USERNAME}/invited/pending.json", INVITE_API_USERNAME, 0),
+        (f"u/{INVITE_API_USERNAME}/invited/pending.json", INVITE_API_USERNAME, split),
+    ]
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_requires_exactly_one_pending_invite_per_city(monkeypatch: pytest.MonkeyPatch, duplicate: bool) -> None:
+    rows = [make_invite(TEST_CITY, 1), make_invite(TEST_CITY, 2)] if duplicate else []
+    monkeypatch.setattr(
+        generate_worldmap,
+        "discourse_get_json",
+        lambda *_args, **_kwargs: pending_response(rows),
+    )
+
+    with pytest.raises(ApiError, match=f"City {TEST_CITY.city}: expected exactly one pending World Map invite"):
+        generate_worldmap.fetch_world_map_invite_urls((TEST_CITY,), now=FIXED_NOW)
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        ({"groups": [{"name": TEST_CITY.attendee_group}]}, "unexpected group grants"),
+        (
+            {"groups": [{"name": TEST_CITY.attendee_group}, {"name": TEST_CITY.attendee_group}]},
+            "unexpected group grants",
+        ),
+        ({"grants_admin": True}, "unexpected staff-role grants"),
+        ({"grants_moderator": True}, "unexpected staff-role grants"),
+        ({"expires_at": "not-a-date"}, "no valid future expiry"),
+        ({"expires_at": "2020-01-01T00:00:00Z"}, "no valid future expiry"),
+        ({"expired": True}, "no valid future expiry"),
+        ({"max_redemptions_allowed": 0}, "no valid remaining uses"),
+        ({"redemption_count": 5_000}, "no valid remaining uses"),
+        ({"redemption_count": True}, "no valid remaining uses"),
+        ({"link": "https://evil.example/invites/key"}, "URL is invalid"),
+        ({"link": "/users/key"}, "URL is invalid"),
+        ({"email": "person@example.com"}, "not a reusable link"),
+    ],
+)
+def test_rejects_misconfigured_city_invites(
+    monkeypatch: pytest.MonkeyPatch, changes: dict[str, object], message: str
+) -> None:
+    invite = make_invite(TEST_CITY, 1, **changes)
+    monkeypatch.setattr(
+        generate_worldmap,
+        "discourse_get_json",
+        lambda *_args, **_kwargs: pending_response([invite]),
+    )
+
+    with pytest.raises(ApiError, match=f"City {TEST_CITY.city}:.*{message}"):
+        generate_worldmap.fetch_world_map_invite_urls((TEST_CITY,), now=FIXED_NOW)
+
+
+@pytest.mark.parametrize(
+    ("response", "message"),
+    [
+        ({"can_see_invite_details": False, "counts": {"pending": 0}, "invites": []}, "did not allow access"),
+        ({"can_see_invite_details": True, "counts": {}, "invites": []}, "invalid count"),
+        ({"can_see_invite_details": True, "counts": {"pending": True}, "invites": []}, "invalid count"),
+        ({"can_see_invite_details": True, "counts": {"pending": 1}, "invites": "bad"}, "valid invites list"),
+        (
+            {"can_see_invite_details": True, "counts": {"pending": 1}, "invites": [{"id": True}]},
+            "invalid invite ID",
+        ),
+    ],
+)
+def test_rejects_incomplete_or_malformed_api_responses(
+    monkeypatch: pytest.MonkeyPatch, response: dict[str, object], message: str
+) -> None:
+    monkeypatch.setattr(generate_worldmap, "discourse_get_json", lambda *_args, **_kwargs: response)
+
+    with pytest.raises(ApiError, match=message):
+        generate_worldmap.fetch_world_map_invite_urls((TEST_CITY,), now=FIXED_NOW)
+
+
+def test_rejects_overlapping_pages_and_count_changes(monkeypatch: pytest.MonkeyPatch) -> None:
+    invite = make_invite(TEST_CITY, 1)
+    responses = {
+        0: pending_response([invite], 2),
+        1: pending_response([invite], 2),
+    }
+    monkeypatch.setattr(
+        generate_worldmap,
+        "discourse_get_json",
+        lambda _endpoint, *, offset, **_kwargs: responses[offset],
+    )
+    with pytest.raises(ApiError, match="pages overlap"):
+        generate_worldmap.fetch_world_map_invite_urls((TEST_CITY,), now=FIXED_NOW)
+
+    responses[1] = pending_response([make_invite(TEST_CITY, 2)], 3)
+    with pytest.raises(ApiError, match="count changed during pagination"):
+        generate_worldmap.fetch_world_map_invite_urls((TEST_CITY,), now=FIXED_NOW)
+
+
+def test_failed_generation_keeps_previous_page_unchanged(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    destination = tmp_path / "map.html"
+    destination.write_text("existing page", encoding="utf-8")
+    monkeypatch.setattr(
+        generate_worldmap,
+        "discourse_get_json",
+        lambda *_args, **_kwargs: pending_response([]),
+    )
+
+    with pytest.raises(ApiError, match=f"City {TEST_CITY.city}: expected exactly one"):
+        generate_worldmap.generate_page(destination, cities=(TEST_CITY,))
+
+    assert destination.read_text(encoding="utf-8") == "existing page"
+
+
+def test_invite_url_is_shared_by_directory_and_popup_without_exposing_credentials(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    invite = make_invite(TEST_CITY, 1, api_key="forum-api-secret")
+    monkeypatch.setattr(
+        generate_worldmap,
+        "discourse_get_json",
+        lambda *_args, **_kwargs: pending_response([invite]),
+    )
+    destination = tmp_path / "map.html"
+
+    generate_worldmap.generate_page(destination, cities=(TEST_CITY,))
+
+    page = destination.read_text(encoding="utf-8")
+    match = re.search(r'<script id="meetup-data" type="application/json">(.*?)</script>', page, re.S)
+    assert match is not None
+    data = json.loads(match.group(1))
+    assert data["locations"][0]["invite_url"] == normalize_discourse_invite_url(invite["link"])
+    assert "forum-api-secret" not in page
+    assert "forum-api-secret" not in caplog.text
+    assert "link.href = location.invite_url;" in page
+    assert "card.append(select, createJoinLink(location));" in page
+    assert "popup.append(city, country, createJoinLink(location));" in page
+    assert "link.target = '_blank';" in page
+    assert "link.rel = 'noopener noreferrer';" in page
+    assert "Join the ${location.city} community" in page
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("/invites/valid_key-1", "https://forum.ansible.com/invites/valid_key-1"),
+        ("/invites/valid_key-1/", "https://forum.ansible.com/invites/valid_key-1/"),
+        ("invites/valid_key-1", "https://forum.ansible.com/invites/valid_key-1"),
+        (
+            "https://forum.ansible.com/invites/valid_key-1",
+            "https://forum.ansible.com/invites/valid_key-1",
+        ),
+        ("https://evil.example/invites/key", None),
+        ("//evil.example/invites/key", None),
+        ("https://forum.ansible.com/invites/key?api_key=secret", None),
+        ("https://forum.ansible.com/invites//key", None),
+        ("javascript:alert(1)", None),
+        ("/users/key", None),
+    ],
+)
+def test_normalizes_only_valid_forum_invite_urls(value: str, expected: str | None) -> None:
+    assert normalize_discourse_invite_url(value) == expected

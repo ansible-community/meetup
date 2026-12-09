@@ -7,7 +7,7 @@ import datetime as dt
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import quote, urljoin, urlparse
+from urllib.parse import quote, urlparse
 
 from tools.common.ansible_events_lib import (
     ATTENDEE_GROUP_PREFIX,
@@ -23,6 +23,7 @@ from tools.common.ansible_events_lib import (
     WORLD_MAP_INVITE_DESCRIPTION_PREFIX,
     ApiError,
     logger,
+    normalize_discourse_invite_url,
 )
 from tools.common.reporting import (
     ReportLink,
@@ -138,14 +139,9 @@ def _invite_url(invite: dict[str, Any], key: str) -> str:
     """Return the invite URL from the API, or its canonical Forum URL."""
     expected_path = f"/invites/{quote(key, safe='')}"
     invite_link = invite.get("link")
-    if isinstance(invite_link, str) and invite_link:
-        parsed_link = urlparse(invite_link)
-        forum_url = urlparse(DISCOURSE_URL)
-        if parsed_link.path.rstrip("/") == expected_path:
-            if parsed_link.scheme == forum_url.scheme and parsed_link.netloc == forum_url.netloc:
-                return invite_link
-            if not parsed_link.scheme and not parsed_link.netloc:
-                return urljoin(DISCOURSE_URL, invite_link)
+    normalized_url = normalize_discourse_invite_url(invite_link)
+    if normalized_url and urlparse(normalized_url).path.rstrip("/") == expected_path:
+        return normalized_url
     return f"{DISCOURSE_URL}{expected_path}"
 
 

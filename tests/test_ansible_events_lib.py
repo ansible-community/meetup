@@ -39,6 +39,20 @@ class TestCityInfoSlug:
             CityInfo(region="Europe", country="UK", slug="new-york", city="New York", timezone="Europe/London")
 
 
+class TestCityInfoCoordinates:
+    def test_coordinates_must_be_a_pair(self) -> None:
+        with pytest.raises(ValueError, match="both latitude and longitude"):
+            CityInfo("Europe", "UK", "london", "London", "Europe/London", latitude=51.5)
+
+    @pytest.mark.parametrize(
+        ("latitude", "longitude"),
+        [(91, 0), (-91, 0), (0, 181), (0, -181), (float("nan"), 0), (0, float("inf"))],
+    )
+    def test_coordinates_must_be_finite_and_in_range(self, latitude: float, longitude: float) -> None:
+        with pytest.raises(ValueError, match="Invalid (latitude|longitude)"):
+            CityInfo("Europe", "UK", "london", "London", "Europe/London", latitude, longitude)
+
+
 class TestCityInfoFrozen:
     def test_cannot_modify_city(self) -> None:
         city = CityInfo(region="Europe", country="UK", slug="london", city="London", timezone="Europe/London")

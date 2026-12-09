@@ -8,14 +8,176 @@ import datetime as dt
 import html
 import json
 import logging
+import os
 import sys
+import tempfile
 import time
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
 OUTPUT = ROOT / "docs/map.html"
 MAP_MARKER_COLOR = "#5bbdbf"
+MAPLIBRE_VERSION = "^5"
+MAPLIBRE_CSS_URL = f"https://unpkg.com/maplibre-gl@{MAPLIBRE_VERSION}/dist/maplibre-gl.css"
+MAPLIBRE_JS_URL = f"https://unpkg.com/maplibre-gl@{MAPLIBRE_VERSION}/dist/maplibre-gl.js"
 LOGGER = logging.getLogger(__name__)
+
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools.common.ansible_events_lib import (  # noqa: E402
+    ApiError,
+    DISCOURSE_URL,
+    INVITE_API_USERNAME,
+    WORLD_MAP_GROUP_NAME,
+    WORLD_MAP_INVITE_DESCRIPTION_PREFIX,
+    normalize_discourse_invite_url,
+)
+from tools.common.cities import CITIES, CityInfo  # noqa: E402
+from tools.common.reporting import discourse_get_json, parse_utc_timestamp, response_records  # noqa: E402
+
+
+def fetch_world_map_invite_urls(cities: Sequence[CityInfo], *, now: dt.datetime | None = None) -> dict[str, str]:
+    """Fetch and validate the one pending World Map invite required for each active city."""
+    expected_groups = {city: frozenset({city.attendee_group, WORLD_MAP_GROUP_NAME}) for city in cities}
+    expected_titles = {f"{WORLD_MAP_INVITE_DESCRIPTION_PREFIX}{city.city}": city for city in cities}
+    if len(expected_titles) != len(cities):
+        raise ApiError("The active city registry contains duplicate World Map invite titles")
+
+    endpoint = f"u/{INVITE_API_USERNAME}/invited/pending.json"
+    offset = 0
+    expected_count: int | None = None
+    seen_ids: set[int] = set()
+    matching_invites: dict[str, list[dict[str, Any]]] = {title: [] for title in expected_titles}
+    while True:
+        response = discourse_get_json(endpoint, run_as=INVITE_API_USERNAME, offset=offset)
+        if response.get("error") or response.get("can_see_invite_details") is not True:
+            raise ApiError("Discourse did not allow access to complete pending invite details")
+        invites = response_records(response, "invites", endpoint)
+        counts = response.get("counts")
+        if not isinstance(counts, dict):
+            raise ApiError("Discourse pending invite response is missing its count")
+        page_count = counts.get("pending")
+        if not isinstance(page_count, int) or isinstance(page_count, bool) or page_count < 0:
+            raise ApiError("Discourse pending invite response has an invalid count")
+        if expected_count is not None and page_count != expected_count:
+            raise ApiError("Discourse pending invite count changed during pagination; rerun generation")
+        expected_count = page_count
+        if offset + len(invites) > expected_count:
+            raise ApiError("Discourse pending invite page exceeds its reported count")
+        if not invites and offset < expected_count:
+            raise ApiError("Discourse pending invite pagination ended before all records were read")
+
+        for invite in invites:
+            invite_id = invite.get("id")
+            if not isinstance(invite_id, int) or isinstance(invite_id, bool) or invite_id < 1:
+                raise ApiError("Discourse pending invite response contains an invalid invite ID")
+            if invite_id in seen_ids:
+                raise ApiError("Discourse pending invite pages overlap; rerun generation")
+            seen_ids.add(invite_id)
+            title = invite.get("description")
+            if isinstance(title, str) and title in matching_invites:
+                matching_invites[title].append(invite)
+
+        offset += len(invites)
+        if offset == expected_count:
+            break
+
+    if expected_count is None or offset != expected_count:
+        raise ApiError(f"Discourse returned {offset} of {expected_count} pending invites")
+
+    generated_at = now or dt.datetime.now(dt.UTC)
+    if generated_at.tzinfo is None:
+        generated_at = generated_at.replace(tzinfo=dt.UTC)
+    generated_at = generated_at.astimezone(dt.UTC)
+
+    invite_urls: dict[str, str] = {}
+    for title, city in expected_titles.items():
+        matches = matching_invites[title]
+        if len(matches) != 1:
+            raise ApiError(f"City {city.city}: expected exactly one pending World Map invite, found {len(matches)}")
+        invite = matches[0]
+        if invite.get("email") or invite.get("domain"):
+            raise ApiError(f"City {city.city}: World Map invite is not a reusable link")
+
+        raw_groups = invite.get("groups")
+        if not isinstance(raw_groups, list):
+            raise ApiError(f"City {city.city}: World Map invite is missing its group list")
+        group_names: list[str] = []
+        for group in raw_groups:
+            name = group.get("name") if isinstance(group, dict) else group
+            if not isinstance(name, str) or not name:
+                raise ApiError(f"City {city.city}: World Map invite contains an invalid group")
+            group_names.append(name)
+        if len(group_names) != len(set(group_names)) or frozenset(group_names) != expected_groups[city]:
+            raise ApiError(f"City {city.city}: World Map invite has unexpected group grants")
+        if invite.get("grants_admin") is not False or invite.get("grants_moderator") is not False:
+            raise ApiError(f"City {city.city}: World Map invite has unexpected staff-role grants")
+
+        expires_at = parse_utc_timestamp(invite.get("expires_at"))
+        if expires_at is None or expires_at <= generated_at or invite.get("expired") is True:
+            raise ApiError(f"City {city.city}: World Map invite has no valid future expiry")
+        max_uses = invite.get("max_redemptions_allowed")
+        used = invite.get("redemption_count")
+        if (
+            not isinstance(max_uses, int)
+            or isinstance(max_uses, bool)
+            or max_uses < 1
+            or not isinstance(used, int)
+            or isinstance(used, bool)
+            or used < 0
+            or used >= max_uses
+        ):
+            raise ApiError(f"City {city.city}: World Map invite has no valid remaining uses")
+
+        invite_url = normalize_discourse_invite_url(invite.get("link"))
+        if invite_url is None:
+            raise ApiError(f"City {city.city}: World Map invite URL is invalid or outside the Forum invite path")
+        invite_urls[city.slug] = invite_url
+
+    return invite_urls
+
+
+def write_page_atomically(output: Path, page: str) -> None:
+    """Replace generated HTML only after a complete page has been written."""
+    output.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=output.parent, prefix=f".{output.name}.", delete=False
+        ) as temporary_file:
+            temporary_path = Path(temporary_file.name)
+            temporary_file.write(page)
+            temporary_file.flush()
+            os.fsync(temporary_file.fileno())
+        os.replace(temporary_path, output)
+    except OSError:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+        raise
+
+
+def generate_page(output: Path, *, cities: Sequence[CityInfo] = CITIES) -> int:
+    """Validate invites, render the map, then replace the output file."""
+    invite_urls = fetch_world_map_invite_urls(cities)
+    locations = [
+        {
+            "slug": city.slug,
+            "city": city.city,
+            "country": city.country,
+            "region": normalise_region(city.region),
+            "timezone": city.timezone,
+            "lat": city.latitude,
+            "lon": city.longitude,
+            "invite_url": invite_urls[city.slug],
+        }
+        for city in cities
+    ]
+    generated_at = dt.datetime.now(dt.UTC).strftime("%Y-%m-%d %H:%M UTC")
+    write_page_atomically(output, render_page(locations, generated_at))
+    return len(locations)
 
 
 def normalise_region(region: str) -> str:
@@ -31,9 +193,7 @@ def normalise_region(region: str) -> str:
 
 def render_page(locations: list[dict[str, object]], generated_at: str) -> str:
     """Render a self-contained interactive meetup-location map and directory."""
-    from tools.common.ansible_events_lib import DISCOURSE_URL
-
-    payload = json.dumps({"locations": locations, "generated_at": generated_at}, ensure_ascii=False)
+    payload = json.dumps({"locations": locations}, ensure_ascii=False)
     payload = payload.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
     safe_json = payload
     return f"""<!doctype html>
@@ -46,7 +206,6 @@ def render_page(locations: list[dict[str, object]], generated_at: str) -> str:
 <link rel="icon" type="image/png" href="https://raw.githubusercontent.com/ansible/logos/refs/heads/main/community-marks/Ansible-Community-Mark-Pool.png">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Red+Hat+Display:300,300i,400,400i,700,700i%7CRed+Hat+Mono:400,400i,700,700i&display=fallback">
 <link rel="stylesheet" href="assets/stylesheets/ansible.css">
-<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@^5/dist/maplibre-gl.css">
 <style>
 :root {{
   color-scheme: light dark;
@@ -64,7 +223,7 @@ h1 {{ font-size: clamp(2rem, 3vw, 2.7rem); line-height: 1.15; margin: .3em 0; }}
 h2 {{ font-size: 1.55rem; margin: 1.4em 0 .5em; }}
 p {{ color: var(--muted); }}
 a {{ color: var(--link); }}
-.brand-label, .subtle {{ font-size: .86rem; }}
+.subtle {{ font-size: .86rem; }}
 .intro {{ max-width: 850px; margin-bottom: 1.25rem; }}
 .controls {{ display: flex; gap: 10px; flex-wrap: wrap; margin: 18px 0; }}
 input, select {{ font: inherit; padding: 10px 12px; border: 1px solid #9aa4ae; border-radius: 4px; color: var(--ink); background: var(--surface); }}
@@ -140,7 +299,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
     <section class="map-panel" aria-labelledby="map-heading">
       <h2 id="map-heading">Meetup map</h2>
       <div id="map" role="application" aria-label="Interactive map of Ansible meetup locations"></div>
-      <p class="map-note"><span id="map-status" aria-live="polite"></span> Map style <a href="https://openfreemap.org/">OpenFreeMap</a> © <a href="https://openmaptiles.org/">OpenMapTiles</a>; data © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>.</p>
+      <p class="map-note"><span id="map-status" aria-live="polite">Loading interactive map…</span> Map style <a href="https://openfreemap.org/">OpenFreeMap</a> © <a href="https://openmaptiles.org/">OpenMapTiles</a>; data © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>.</p>
     </section>
     <section class="results-panel" aria-labelledby="results-heading">
       <h2 id="results-heading">Meetup locations</h2>
@@ -167,16 +326,14 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   <p class="subtle">Page data generated {html.escape(generated_at)}. Questions? Visit the <a href="{DISCOURSE_URL}/c/ansible-community/">Ansible Community Forum</a>.</p>
 </main>
 <script id="meetup-data" type="application/json">{safe_json}</script>
-<script src="https://unpkg.com/maplibre-gl@^5/dist/maplibre-gl.js"></script>
+<script id="maplibre-script" defer src="{MAPLIBRE_JS_URL}"></script>
 <script>
 const locations = JSON.parse(document.getElementById('meetup-data').textContent).locations;
 const regions = [...new Set(locations.map(location => location.region))].sort();
-const colorScheme = window.matchMedia('(prefers-color-scheme: dark)');
 const styleFor = isDark => `https://tiles.openfreemap.org/styles/${{isDark ? 'dark' : 'liberty'}}`;
-let activeStyle = styleFor(colorScheme.matches);
-const map = new maplibregl.Map({{container: 'map', style: activeStyle, center: [0, 20], zoom: 1.2}});
-map.addControl(new maplibregl.NavigationControl(), 'top-right');
-map.addControl(new maplibregl.FullscreenControl(), 'top-right');
+let activeStyle = null;
+let colorScheme = null;
+let map = null;
 const regionSelect = document.getElementById('region-filter');
 const searchInput = document.getElementById('search');
 const results = document.getElementById('results');
@@ -189,9 +346,6 @@ regions.forEach(region => {{
   option.textContent = region;
   regionSelect.append(option);
 }});
-function esc(value) {{
-  return String(value).replace(/[&<>"']/g, character => ({{'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}}[character]));
-}}
 function normaliseSearch(value) {{
   return value.normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').toLocaleLowerCase();
 }}
@@ -217,9 +371,19 @@ function featureCollection(rows) {{
     features: rows.map(location => ({{
       type: 'Feature',
       geometry: {{type: 'Point', coordinates: [location.lon, location.lat]}},
-      properties: {{slug: location.slug, city: location.city, country: location.country, selected: location.slug === selectedSlug}}
+      properties: {{slug: location.slug, city: location.city, country: location.country, invite_url: location.invite_url, selected: location.slug === selectedSlug}}
     }}))
   }};
+}}
+function createJoinLink(location) {{
+  const link = document.createElement('a');
+  link.className = 'subscribe';
+  link.href = location.invite_url;
+  link.target = '_blank';
+  link.rel = 'noopener noreferrer';
+  link.setAttribute('aria-label', `Join the ${{location.city}} community`);
+  link.textContent = `Join the ${{location.city}} community`;
+  return link;
 }}
 function renderLocations() {{
   const query = normaliseSearch(searchInput.value.trim());
@@ -229,9 +393,11 @@ function renderLocations() {{
     searchMatches(location, query)
   ).sort((first, second) => first.city.localeCompare(second.city));
   document.getElementById('location-count').textContent = `${{shown.length}} of ${{locations.length}} locations`;
-  const source = map.getSource('meetup-locations');
+  const source = map?.getSource('meetup-locations');
   if (source) source.setData(featureCollection(shown));
-  document.getElementById('map-status').textContent = `${{shown.length}} locations shown. Click a circle to zoom in, or a pin for details.`;
+  if (mapReady) {{
+    document.getElementById('map-status').textContent = `${{shown.length}} locations shown. Click a circle to zoom in, or a pin for details.`;
+  }}
 
   results.replaceChildren();
   if (!shown.length) {{
@@ -276,7 +442,7 @@ function renderLocations() {{
         timezone.textContent = formatTimezone(location.timezone);
         select.append(city, country, timezone);
         select.addEventListener('click', () => selectLocation(location.slug));
-        card.append(select);
+        card.append(select, createJoinLink(location));
         grid.append(card);
       }});
       details.append(grid);
@@ -294,7 +460,7 @@ function selectLocation(slug, fromMap = false) {{
 }}
 async function expandCluster(event) {{
   const feature = event.features?.[0];
-  if (!feature) return;
+  if (!feature || !map) return;
   const zoom = await map.getSource('meetup-locations').getClusterExpansionZoom(feature.properties.cluster_id);
   map.easeTo({{center: feature.geometry.coordinates, zoom}});
 }}
@@ -329,38 +495,79 @@ function addMeetupLayers() {{
   mapReady = true;
   renderLocations();
 }}
-map.on('style.load', addMeetupLayers);
-map.on('click', event => {{
-  const layers = ['meetup-clusters', 'meetup-cluster-count', 'meetup-points'].filter(layer => map.getLayer(layer));
-  if (!layers.length) return;
-  const feature = map.queryRenderedFeatures(event.point, {{layers}})[0];
-  if (!feature) return;
-  if (feature.layer.id === 'meetup-clusters' || feature.layer.id === 'meetup-cluster-count') {{
-    expandCluster({{features: [feature]}});
+function initializeMap() {{
+  if (typeof maplibregl === 'undefined') {{
+    document.getElementById('map').hidden = true;
+    document.getElementById('map-status').textContent = 'The interactive map is unavailable. Search or browse the locations below.';
     return;
   }}
-  {{
+  const mapStyles = document.createElement('link');
+  mapStyles.rel = 'stylesheet';
+  mapStyles.href = '{MAPLIBRE_CSS_URL}';
+  mapStyles.addEventListener('load', startMap, {{once: true}});
+  mapStyles.addEventListener('error', () => {{
+    document.getElementById('map').hidden = true;
+    document.getElementById('map-status').textContent = 'The map styles could not load. Search or browse the locations below.';
+  }}, {{once: true}});
+  document.head.append(mapStyles);
+}}
+function startMap() {{
+  try {{
+    colorScheme = window.matchMedia('(prefers-color-scheme: dark)');
+    activeStyle = styleFor(colorScheme.matches);
+    map = new maplibregl.Map({{container: 'map', style: activeStyle, center: [0, 20], zoom: 1.2}});
+    map.addControl(new maplibregl.NavigationControl(), 'top-right');
+    map.addControl(new maplibregl.FullscreenControl(), 'top-right');
+  }} catch (error) {{
+    document.getElementById('map').hidden = true;
+    document.getElementById('map-status').textContent = 'The interactive map could not be started. Search or browse the locations below.';
+    return;
+  }}
+  map.on('style.load', addMeetupLayers);
+  map.on('error', () => {{
+    if (!mapReady) document.getElementById('map-status').textContent = 'The map could not load. Search or browse the locations below.';
+  }});
+  map.on('click', event => {{
+    const layers = ['meetup-clusters', 'meetup-cluster-count', 'meetup-points'].filter(layer => map.getLayer(layer));
+    if (!layers.length) return;
+    const feature = map.queryRenderedFeatures(event.point, {{layers}})[0];
+    if (!feature) return;
+    if (feature.layer.id === 'meetup-clusters' || feature.layer.id === 'meetup-cluster-count') {{
+      expandCluster({{features: [feature]}});
+      return;
+    }}
     const location = feature.properties;
     selectLocation(location.slug, true);
-    const popup = `<strong>${{esc(location.city)}}</strong><br>${{esc(location.country)}}`;
-    new maplibregl.Popup({{offset: 12}}).setLngLat(feature.geometry.coordinates).setHTML(popup).addTo(map);
-  }}
-}});
-map.on('mousemove', event => {{
-  const layers = ['meetup-clusters', 'meetup-cluster-count', 'meetup-points'].filter(layer => map.getLayer(layer));
-  if (!layers.length) return;
-  map.getCanvas().style.cursor = map.queryRenderedFeatures(event.point, {{layers}}).length ? 'pointer' : '';
-}});
-colorScheme.addEventListener('change', event => {{
-  const nextStyle = styleFor(event.matches);
-  if (nextStyle !== activeStyle) {{
-    activeStyle = nextStyle;
-    map.setStyle(nextStyle, {{diff: false}});
-  }}
-}});
+    const popup = document.createElement('div');
+    const city = document.createElement('strong');
+    city.textContent = location.city;
+    const country = document.createElement('div');
+    country.textContent = location.country;
+    popup.append(city, country, createJoinLink(location));
+    new maplibregl.Popup({{offset: 12}}).setLngLat(feature.geometry.coordinates).setDOMContent(popup).addTo(map);
+  }});
+  map.on('mousemove', event => {{
+    const layers = ['meetup-clusters', 'meetup-cluster-count', 'meetup-points'].filter(layer => map.getLayer(layer));
+    if (!layers.length) return;
+    map.getCanvas().style.cursor = map.queryRenderedFeatures(event.point, {{layers}}).length ? 'pointer' : '';
+  }});
+  colorScheme.addEventListener('change', event => {{
+    const nextStyle = styleFor(event.matches);
+    if (nextStyle !== activeStyle) {{
+      activeStyle = nextStyle;
+      mapReady = false;
+      map.setStyle(nextStyle, {{diff: false}});
+    }}
+  }});
+}}
 searchInput.addEventListener('input', renderLocations);
 regionSelect.addEventListener('change', renderLocations);
+// Render the directory before starting the optional map dependency.
+// A blocked CDN or unavailable tile server must not hide meetup locations.
 renderLocations();
+const maplibreScript = document.getElementById('maplibre-script');
+maplibreScript.addEventListener('load', initializeMap, {{once: true}});
+maplibreScript.addEventListener('error', initializeMap, {{once: true}});
 </script>
 </body>
 </html>"""
@@ -382,30 +589,16 @@ def main() -> None:
         format="%(asctime)s %(levelname)s %(message)s" if args.v else "%(levelname)s: %(message)s",
         force=True,
     )
-    sys.path.insert(0, str(ROOT))
-    from tools.common.ansible_event_cities import CITIES
-
-    locations = [
-        {
-            "slug": city.slug,
-            "city": city.city,
-            "country": city.country,
-            "region": normalise_region(city.region),
-            "timezone": city.timezone,
-            "lat": city.latitude,
-            "lon": city.longitude,
-        }
-        for city in CITIES
-    ]
-    LOGGER.info("Loaded canonical coordinates for %s locations", len(locations))
     started_at = time.monotonic()
-    generated_at = dt.datetime.now(dt.UTC).strftime("%Y-%m-%d %H:%M UTC")
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(render_page(locations, generated_at), encoding="utf-8")
+    try:
+        location_count = generate_page(args.output)
+    except ApiError as exc:
+        LOGGER.error("%s", exc)
+        raise SystemExit(1) from exc
     LOGGER.info(
         "Generated %s (%s locations) in %.1f seconds",
         args.output,
-        len(locations),
+        location_count,
         time.monotonic() - started_at,
     )
 
