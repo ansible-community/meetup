@@ -134,13 +134,17 @@ def test_rendered_page_uses_ansible_theme_and_map_controls() -> None:
     assert ".maplibregl-popup-content { color: var(--ink) !important; background: var(--surface) !important;" in page
     assert "America/Argentina/Buenos_Aires" not in page
     assert "https://luma.com/ansible-community" in page
+    assert "https://luma.com/ansible-community?utm_source=worldmap" in page
     assert "https://forum.ansible.com/c/news/bullhorn/17" in page
     assert "https://forum.ansible.com/discourse-post-event/events.ics" in page
     assert ".discovery-grid { display: flex; flex-direction: column; gap: 20px; }" in page
     assert page.index('id="map"') < page.index('id="results-heading"')
     assert 'id="community-links-heading"' in page
-    assert page.index('id="map"') < page.index('id="community-links-heading"')
-    assert "Subscribe to all Forum events (ICS)" in page
+    assert page.index('id="community-links-heading"') < page.index('id="map"')
+    assert 'href="webcal://forum.ansible.com/discourse-post-event/events.ics"' in page
+    assert "calendar.google.com/calendar/r?cid=https%3A%2F%2Fforum.ansible.com" in page
+    assert "outlook.live.com/calendar/0/addfromweb?url=https%3A%2F%2Fforum.ansible.com" in page
+    assert "Subscribe to all Forum events" in page
     assert "Subscribe to the Ansible Bullhorn" in page
     assert 'class="luma-subscribe-btn"' in page
     assert 'target="_blank" rel="noopener noreferrer"' in page

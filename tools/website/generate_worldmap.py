@@ -256,6 +256,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .community-links {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr)); gap: 12px; margin: 24px 0; }}
 .community-link {{ min-width: 0; padding: 16px; border: 1px solid var(--line); border-radius: 6px; background: color-mix(in srgb, var(--surface) 96%, var(--brand)); }}
 .community-link p {{ margin: 8px 0 0; font-size: .9rem; }}
+.community-link code {{ overflow-wrap: anywhere; }}
 #map {{ height: min(72vh, 780px); min-height: 430px; border: 1px solid var(--line); border-radius: 4px; z-index: 0; }}
 .map-panel h2 {{ margin-top: 0; }}
 .map-note {{ font-size: .85rem; margin: .45em 0; }}
@@ -287,6 +288,28 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 </head>
 <body>
 <main>
+  <section aria-labelledby="community-links-heading">
+    <h2 id="community-links-heading">Stay connected</h2>
+    <div class="community-links">
+      <article class="community-link">
+        <a class="subscribe" href="https://forum.ansible.com/c/news/bullhorn/17" target="_blank" rel="noopener noreferrer">Subscribe to the Ansible Bullhorn</a>
+        <p>Open the Bullhorn category, select the bell, then choose Watching.</p>
+      </article>
+      <article class="community-link">
+        <a class="luma-subscribe-btn" href="{LUMA_CALENDAR_URL}?utm_source=worldmap" target="_blank" rel="noopener noreferrer"><svg aria-hidden="true" focusable="false" width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M19 4h-1V2h-2v2H8V2H6v2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm0 16H5V10h14v10zm0-12H5V6h14v2z"/></svg>Follow on Luma</a>
+        <p>The Ansible Community calendar shares some, but not all, Ansible events.</p>
+      </article>
+      <article class="community-link">
+        <strong>Subscribe to all Forum events</strong>
+        <p>Choose your calendar to subscribe and receive updates:</p>
+        <p><a href="webcal://forum.ansible.com/discourse-post-event/events.ics">Apple Calendar / Outlook</a> |
+          <a href="https://calendar.google.com/calendar/r?cid=https%3A%2F%2Fforum.ansible.com%2Fdiscourse-post-event%2Fevents.ics" target="_blank" rel="noopener noreferrer">Google Calendar</a> |
+          <a href="https://outlook.live.com/calendar/0/addfromweb?url=https%3A%2F%2Fforum.ansible.com%2Fdiscourse-post-event%2Fevents.ics&amp;name=Ansible%20Events" target="_blank" rel="noopener noreferrer">Outlook.com</a>
+        </p>
+        <p>For other calendar apps, add this feed by URL: <code>https://forum.ansible.com/discourse-post-event/events.ics</code></p>
+      </article>
+    </div>
+  </section>
   <h1>Find your local Ansible meetup</h1>
   <p class="intro">Search by city, country, or region to find a nearby Ansible meetup. Choose a location to see it on the map.</p>
   <div class="controls">
@@ -307,23 +330,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
       <div id="results" aria-live="polite"></div>
     </section>
   </div>
-  <section aria-labelledby="community-links-heading">
-    <h2 id="community-links-heading">Stay connected</h2>
-    <div class="community-links">
-      <article class="community-link">
-        <a class="subscribe" href="https://forum.ansible.com/c/news/bullhorn/17" target="_blank" rel="noopener noreferrer">Subscribe to the Ansible Bullhorn</a>
-        <p>Open the Bullhorn category, select the bell, then choose Watching.</p>
-      </article>
-      <article class="community-link">
-        <a class="luma-subscribe-btn" href="{LUMA_CALENDAR_URL}" target="_blank" rel="noopener noreferrer"><svg aria-hidden="true" focusable="false" width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M19 4h-1V2h-2v2H8V2H6v2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm0 16H5V10h14v10zm0-12H5V6h14v2z"/></svg>Follow on Luma</a>
-        <p>The Ansible Community calendar shares some, but not all, Ansible events.</p>
-      </article>
-      <article class="community-link">
-        <a class="subscribe" href="https://forum.ansible.com/discourse-post-event/events.ics" target="_blank" rel="noopener noreferrer">Subscribe to all Forum events (ICS)</a>
-        <p>Add the Forum's all-events calendar feed to your calendar app.</p>
-      </article>
-    </div>
-  </section>
+
   <p class="subtle">Page data generated {html.escape(generated_at)}. Questions? Visit the <a href="{DISCOURSE_URL}/c/ansible-community/">Ansible Community Forum</a>.</p>
 </main>
 <script id="meetup-data" type="application/json">{safe_json}</script>

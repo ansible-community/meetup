@@ -93,11 +93,11 @@ Use verbose output to inspect progress and runtime:
 uv run python tools/website/generate_worldmap.py -v
 ```
 
-Build the Read the Docs site, then serve the generated `site` directory over HTTP so the theme assets are available:
+Build the Read the Docs site with strict checks, then start Zensical's preview server. It serves the site over HTTP and rebuilds it when documentation files change:
 
 ```console
-uv run mkdocs build --strict
-uv run python -m http.server 8000 --bind 127.0.0.1 --directory site
+uv run zensical build --strict
+uv run zensical serve --dev-addr 127.0.0.1:8000
 ```
 
 Then open <http://127.0.0.1:8000/map.html>. HTTP serving avoids browser restrictions that can affect pages opened with `file://`.
