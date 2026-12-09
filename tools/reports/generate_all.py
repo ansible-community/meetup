@@ -62,6 +62,7 @@ from tools.reports.audit_organisers import (
     REVIEW_FIELDNAMES as ORGANISER_REVIEW_FIELDNAMES,
     build_report as build_organiser_report,
 )
+from tools.reports import luma
 
 LATEST_REPORT_PATH = Path("tools/output/community-audit.html")
 MEETUP_GROUP_FIELDNAMES = [
@@ -108,6 +109,17 @@ GRAPH_SERIES = tuple(
     for source_key, source_label, source_css in GRAPH_SOURCES
     for age_key, age_label, age_css in GRAPH_ACCOUNT_AGES
 )
+
+
+def _graph_legend_item(key: str, label: str, css: str, *, interactive: bool = True) -> str:
+    """Render a consistently styled chart legend item."""
+    swatch = f'<span class="legend-swatch {css}" aria-hidden="true"></span>{html.escape(label)}'
+    if interactive:
+        return (
+            f'<li><button type="button" class="legend-toggle" data-series="{html.escape(key, quote=True)}" '
+            f'aria-pressed="true">{swatch}</button></li>'
+        )
+    return f"<li>{swatch}</li>"
 
 
 def _city_organiser_coverage(organiser_rows: list[ReportRow]) -> tuple[int, int]:
@@ -206,11 +218,7 @@ def daily_graph_html(daily_data: list[dict[str, Any]], *, end_date: dt.date) -> 
         [{"key": key, "label": label} for key, label, _css in GRAPH_SOURCES],
         separators=(",", ":"),
     ).replace("<", "\\u003c")
-    legend_items = "".join(
-        f'<li><button type="button" class="legend-toggle" data-series="{key}" aria-pressed="true">'
-        f'<span class="legend-swatch {css}" aria-hidden="true"></span>{html.escape(label)}</button></li>'
-        for key, label, css, _source, _category, _age in GRAPH_SERIES
-    )
+    legend_items = "".join(_graph_legend_item(series[0], series[1], series[2]) for series in GRAPH_SERIES)
     return (
         '<div class="graph-controls">'
         '<p class="graph-note">Each day has two stacked bars: Meetup Pro on the left and World Map on the right. '
@@ -228,9 +236,7 @@ def daily_graph_html(daily_data: list[dict[str, Any]], *, end_date: dt.date) -> 
         'role="img" aria-label="Daily side-by-side stacked bars by invite source and cumulative '
         'Meetup Pro migration redeemers"></svg></div>'
         f'<ul class="graph-legend" aria-label="Graph series visibility">{legend_items}'
-        '<li><button type="button" class="legend-toggle" data-series="cumulative" aria-pressed="true">'
-        '<span class="legend-swatch series-cumulative" aria-hidden="true"></span>'
-        "Cumulative Meetup Pro migration redeemers</button></li>"
+        f"{_graph_legend_item('cumulative', 'Cumulative Meetup Pro migration redeemers', 'series-cumulative')}"
         "</ul>"
         '<div id="migration-chart-tooltip" class="chart-tooltip" role="tooltip" aria-live="polite" hidden></div>'
         '<p id="migration-chart-empty" class="graph-note" hidden>No invite redeemers in this range.</p>'
@@ -483,10 +489,10 @@ def progress_overview_html(
 
     return (
         '<section class="progress-overview" aria-labelledby="progress-snapshot">'
-        '<h2 id="progress-snapshot">Progress snapshot</h2>'
+        '<h3 id="progress-snapshot">Meetup progress snapshot</h3>'
         f'<div class="metric-grid">{metric_cards}</div>'
         '<section class="progress-graph" aria-labelledby="migration-graph-title">'
-        '<h2 id="migration-graph-title">Daily invite redeemers by source</h2>'
+        '<h4 id="migration-graph-title">Daily invite redeemers by source</h4>'
         f"{chart}"
         "</section></section>"
     )
@@ -630,7 +636,7 @@ def meetup_group_rows(
 
 
 def generate_all_reports(output_path: Path | None = None) -> Path:
-    """Build each report separately and write both sections to one private HTML file."""
+    """Build and write the combined private community audit HTML report."""
     generated_at = dt.datetime.now().astimezone()
     destination = output_path or report_output_path("community-audit", now=generated_at)
     is_latest_report = destination.resolve() == LATEST_REPORT_PATH.resolve()
@@ -638,6 +644,7 @@ def generate_all_reports(output_path: Path | None = None) -> Path:
         raise FileExistsError(f"Refusing to overwrite existing report: {destination}")
 
     meetup_snapshot = read_meetup_group_snapshot()
+    luma_report = luma.collect_report_data()
     groups = list_discourse_groups()
     membership_rows = run_data_explorer_query(MEETUP_GROUP_MEMBERSHIP_QUERY_ID, MEMBERSHIP_COLUMNS)
     organiser_review_rows = run_data_explorer_query(MEETUP_ORGANISER_REVIEW_QUERY_ID, REVIEW_COLUMNS)
@@ -729,22 +736,30 @@ def generate_all_reports(output_path: Path | None = None) -> Path:
             world_map_group_rows,
         ),
         ReportSection("Attendee groups and badges", "attendee-groups", COMBINED_ATTENDEE_FIELDNAMES, attendee_rows),
+        *luma.report_sections(luma_report),
     ]
-    overview_html = progress_overview_html(
-        organiser_coverage=_city_organiser_coverage(organiser_rows),
-        member_coverage=_city_attendee_coverage(attendee_rows),
-        migrated_members=len(members_by_group[MIGRATED_GROUP_NAME]),
-        events=invite_report.events,
-        timeline_available=invite_report.timeline_available,
-        timeline_issue=invite_report.timeline_issue,
-        generated_at=generated_at,
+    dashboard_html = (
+        '<section class="progress-overview dashboard" aria-labelledby="dashboard-heading">'
+        '<h2 id="dashboard-heading">Dashboard</h2>'
+        + progress_overview_html(
+            organiser_coverage=_city_organiser_coverage(organiser_rows),
+            member_coverage=_city_attendee_coverage(attendee_rows),
+            migrated_members=len(members_by_group[MIGRATED_GROUP_NAME]),
+            events=invite_report.events,
+            timeline_available=invite_report.timeline_available,
+            timeline_issue=invite_report.timeline_issue,
+            generated_at=generated_at,
+        )
+        + luma.progress_overview_html(luma_report)
+        + "</section>"
     )
+    sections.insert(0, migrated_section)
     content = render_html_report(
         "Community Meetup audit",
         sections,
         generated_at=generated_at,
-        overview_html=overview_html,
-        top_sections=[migrated_section],
+        overview_html=dashboard_html,
+        overview_toc=("dashboard", "Dashboard"),
         reading_notes=[
             "Group member counts show the current Forum roster. Invite counts show successful redemptions, "
             "not link clicks.",
@@ -767,7 +782,7 @@ def generate_all_reports(output_path: Path | None = None) -> Path:
 
 def main() -> None:
     """Generate and save the combined community audit report."""
-    parser = argparse.ArgumentParser(description="Generate the combined HTML Meetup audit report")
+    parser = argparse.ArgumentParser(description="Generate the combined HTML community audit report")
     parser.add_argument(
         "--output",
         type=Path,

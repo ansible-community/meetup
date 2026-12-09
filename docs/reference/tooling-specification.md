@@ -347,6 +347,23 @@ Add `--forum --organiser FORUM_USERNAME` to create a Forum topic and link it to 
 - Print to stdout (not file, not API).
 - See Section 8 for full specification.
 
+**Read-only Luma data in the combined report:** `tools.reports.inspect_luma_api` is the read-only data collector used by `tools.reports.generate_all`. The combined `community-audit.html` includes a Luma Progress snapshot, contact record growth and cumulative totals, calendar events, and aggregate guest data for managed events. No separate Luma HTML report is generated. Configure `LUMA_API_KEY` to include the Luma sections; when the key is missing, the calendar scope does not match, or Luma data cannot be read, the report marks those sections unavailable and still generates the Forum/Meetup audit.
+
+The Luma report collector verifies the key's scope against the Ansible Community calendar before reading its inventory. It paginates events, contacts, and guest records; guest data is fetched only for events with confirmed `access=manage`. It includes guest-record counts and aggregate counts for standard UTM fields (`utm_source`, `utm_medium`, `utm_campaign`, `utm_term`, and `utm_content`). Guest names, emails, registration answers, contact values, and click IDs are never included. Contact creation counts describe only contacts currently returned by the API, may include imports and event registrants, and are not follower totals or net growth. The cumulative contact series represents the current-list cohort from its earliest available month; historical growth requires periodic snapshots.
+
+The `inspect_luma_api` command remains available for read-only JSON investigation of API response shapes. It prints the public OpenAPI operation catalog, supports aggregate contact inspection and guest attribution checks for selected managed event IDs, uses cursor pagination with repeated-cursor detection and a page safety limit, and follows the shared request pacing and retry rules.
+
+```console
+uv run python -m tools.reports.generate_all
+uv run python -m tools.reports.inspect_luma_api --include-contacts
+uv run python -m tools.reports.inspect_luma_api --search-contact-value meetup
+uv run python -m tools.reports.inspect_luma_api --include-report-aggregates
+uv run python -m tools.reports.inspect_luma_api --catalog-only
+```
+
+After finding a managed event ID under `calendar_events.event_references`, run `uv run python -m tools.reports.inspect_luma_api --guest-event-id REAL_EVENT_ID` to inspect its aggregate attribution fields.
+
+
 ### 4.3 SSO Authentication
 
 Authentication is provided by the separate `meetup-pretix-discourse-auth` plugin. This repository provisions the Forum and Pretix resources used by that plugin; it does not implement or diagnose the SSO flow.

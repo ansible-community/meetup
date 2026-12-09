@@ -85,6 +85,34 @@ class TestGetCity:
         assert get_city("valencia") is None
 
 
+class TestLumaApiHelpers:
+    def test_shared_client_restricts_hosts_and_tracks_rate_headers(self, monkeypatch):
+        from tools.common import ansible_events_lib
+
+        client = ansible_events_lib.LumaApiClient("secret")
+        request = Mock(return_value=Mock(status_code=200, headers={"X-RateLimit-Remaining": "199"}))
+        monkeypatch.setattr(client.session, "request", request)
+
+        client.request("GET", "/v1/test")
+
+        assert request.call_args.args == ("GET", "https://public-api.luma.com/v1/test")
+        assert request.call_args.kwargs["headers"] == {"x-luma-api-key": "secret"}
+        assert client.request_count == 1
+        assert client.latest_rate_limit_headers == {"X-RateLimit-Remaining": "199"}
+        with pytest.raises(ansible_events_lib.ApiError, match="outside public-api.luma.com"):
+            client.request("GET", "https://attacker.example/v1/test")
+        assert request.call_count == 1
+
+    def test_page_iterator_rejects_repeated_cursor(self):
+        from tools.common import ansible_events_lib
+
+        responses = iter([{"next_cursor": "cursor-2"}, {"next_cursor": "cursor-2"}])
+        pages = ansible_events_lib.iter_luma_pages(lambda _params: next(responses), {}, resource="contacts")
+
+        with pytest.raises(ansible_events_lib.ApiError, match="repeated cursor"):
+            list(pages)
+
+
 class TestCitiesRegistry:
     expected_countries = frozenset(
         {
