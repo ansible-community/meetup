@@ -345,16 +345,15 @@ Questions? Talk proposals? Need a ride? Reply below — this topic is your space
         "date_from": args.date,
         "date_to": end_dt.strftime("%Y-%m-%dT%H:%M:%S"),
         "timezone": event_timezone,
-        "clone_from": TEMPLATE_SLUG,
         "meta_data": {"forum_topic_url": forum_url} if forum_url is not None else {},
     }
 
     try:
-        pretix_event = pretix_req("POST", "events", event_payload)
+        pretix_event = pretix_req("POST", f"events?clone_from={TEMPLATE_SLUG}", event_payload)
     except ApiError as exc:
         if post_id is not None:
             discourse_req("DELETE", f"posts/{post_id}.json")
-        if "Pretix POST events failed: 403" in str(exc):
+        if f"Pretix POST events?clone_from={TEMPLATE_SLUG} failed: 403" in str(exc):
             cleanup_note = "The draft Forum post was removed. " if post_id is not None else ""
             raise ApiError(
                 f"Pretix denied event creation for {target_slug!r} (POST events/ returned 403). "

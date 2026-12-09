@@ -81,6 +81,7 @@ def log_check(message: str, *args: Any) -> None:
     """Log an individual field check nested under its resource."""
     logger.info("%s  " + message, " " * _LOG_INDENT, *args)
 
+
 DISCOURSE_AUTH_PLUGIN = "pretix_discourse_auth"
 CHECKOUT_SSO_SETTING = "pretix_discourse_auth_require_checkout_sso"
 BOOTSTRAP_USERS_ENDPOINT = "discourse/bootstrap-users/"
@@ -1360,13 +1361,17 @@ def reconcile_pretix() -> None:
 
     logger.info("Provisioning initial Pretix SSO accounts...")
     accounts = pretix_req("POST", BOOTSTRAP_USERS_ENDPOINT).get("accounts")
-    if not isinstance(accounts, list) or not accounts or any(
-        not isinstance(account, dict)
-        or not isinstance(account.get("forum_username"), str)
-        or not isinstance(account.get("pretix_user_id"), int)
-        or isinstance(account.get("pretix_user_id"), bool)
-        or not isinstance(account.get("is_staff"), bool)
-        for account in accounts
+    if (
+        not isinstance(accounts, list)
+        or not accounts
+        or any(
+            not isinstance(account, dict)
+            or not isinstance(account.get("forum_username"), str)
+            or not isinstance(account.get("pretix_user_id"), int)
+            or isinstance(account.get("pretix_user_id"), bool)
+            or not isinstance(account.get("is_staff"), bool)
+            for account in accounts
+        )
     ):
         raise ApiError("Pretix bootstrap account response is missing a valid accounts list")
     for account in accounts:
@@ -1380,9 +1385,7 @@ def reconcile_pretix() -> None:
             account["forum_username"],
             "enabled" if account["is_staff"] else "not enabled",
         )
-    accounts_without_site_admin = [
-        account["forum_username"] for account in accounts if not account["is_staff"]
-    ]
+    accounts_without_site_admin = [account["forum_username"] for account in accounts if not account["is_staff"]]
     if accounts_without_site_admin:
         logger.warning(
             "Enable Is site admin in Pretix Users for: %s",

@@ -127,7 +127,7 @@ If `external_id` or `email` is missing/empty, reject.
 #### Step 6: Group parsing
 - Ignore all group claims except names fully matching `^meetup-organisers-([a-z]+)$`; malformed names using the organiser prefix reject the callback.
 - The city slug must contain lowercase ASCII letters only; hyphens, spaces, and numbers are not accepted.
-- Resolve the slug dynamically against existing city teams named `Ansible Meetup Organisers - {city}` within the configured Pretix organizer. The prefix must match exactly. Normalize the display-name suffix with Unicode NFKD, discard every character except ASCII letters, then lowercase; the result must equal the claimed slug. For example, `New York` resolves to `newyork` and `São Paulo` to `saopaulo`. Require exactly one match, including across normalization collisions; missing or ambiguous teams reject the callback before user provisioning.
+- Resolve the slug dynamically against existing city teams named `Ansible Meetup Organisers - {city}` within the configured Pretix organizer. The prefix must match exactly. Normalize the display-name suffix with Unicode NFKD, discard every character except ASCII letters, then lowercase; the result must equal the claimed slug. For example, `New York` resolves to `newyork` and `São Paulo` to `saopaulo`. If a suffix starts with the branding prefix `Ansible `, also try it without that prefix to support the `Ansible Benelux` team and `meetup-organisers-benelux` group. Require exactly one match, including across normalization collisions; missing or ambiguous teams reject the callback before user provisioning.
 - A user is privileged when they have a valid exact city claim, belong to the bootstrap-admin username allowlist, already belong to a city organiser team or `Ansible Meetup Staff`, or already have `is_staff=true`. The Forum cannot grant staff-team membership.
 
 #### Step 7: Positive 2FA assertion
@@ -236,10 +236,106 @@ Team.objects.filter(organizer=ORGANIZER, name__in=expected_team_names)
 2. The step links to `/_discourse/checkout/start/` with the event, organizer, validated checkout return path, and widget cart namespace. The start view confirms the event setting and that the selected cart still exists, then saves a separate checkout nonce and cart state in the attendee's Pretix session.
 3. The browser is redirected through DiscourseConnect using the shared SSO secret and `require_2fa=true`. The signed callback returns to `/_discourse/checkout/return/`; control-panel login continues to use `/_discourse/login/return/` and its independent session state.
 4. The callback validates the signature, single-use nonce and age, identity fields, account moderation status through the Forum Admin API, and the event/cart state. Cancelled, invalid, expired, or replayed callbacks fail closed.
-5. The plugin creates or retrieves an organizer-scoped Pretix customer by `forum:{external_id}`, a stable, namespaced Forum identifier. It never links an existing customer by email alone; an email collision without the matching Forum ID is rejected. The account is marked verified, gets an unusable Pretix password, and is attached to the cart and resulting order. The Pretix customer session also stores a server-side Forum-authentication marker bound to organizer and the namespaced external ID.
-6. The attendee returns to the checkout path with their cart. The custom step verifies both the Forum marker and cart/customer match. Pretix's checkout flow checks every prior step server-side before the confirmation step, so direct navigation to order confirmation cannot skip this requirement. The embedded widget uses a top-level Forum redirect and resumes the namespaced cart. Pretix password login by itself cannot satisfy the step.
+5. The plugin creates or retrieves an organizer-scoped Pretix customer by `forum:{external_id}`, a stable, namespaced Forum identifier. It never links an existing customer by email alone; an email collision without the matching Forum ID is rejected. The account is marked verified, gets an unusable Pretix password, and is attached to the cart and resulting order. The Pretix customer session also stores a server-side Forum-authentication marker bound to organizer, the namespaced external ID, and the active Django session key. Pretix customer logout rotates that session key, invalidating the old marker.
+6. The attendee returns to the checkout path with their cart. The custom step verifies both the Forum marker and cart/customer match; when a still-valid Forum customer session starts a new cart, the step binds that cart to the authenticated customer. A cart already linked to another customer remains incomplete until the attendee authenticates and switches identity. Pretix's checkout flow checks every prior step server-side before the confirmation step, so direct navigation to order confirmation cannot skip this requirement. The embedded widget uses a top-level Forum redirect and resumes the namespaced cart. Pretix password login by itself cannot satisfy the step.
 
 The callback uses a separate single-use nonce state from control-panel SSO, plus an atomic shared-cache replay claim. Every account linked through this flow has its Pretix password disabled, including an existing account found by Forum ID. Existing control-panel login behavior is unchanged. If customer account provisioning or Forum enrichment fails, checkout remains blocked.
+
+### 3.2.1 Default and Forum SSO attendee workflows
+
+The diagrams compare a Pretix event without this plugin requirement to a future event cloned from the reconciled Meetup template. The PR enables the requirement on the template for newly cloned events; it does not retrofit existing events. The same attendee flow applies to the public shop and embedded widget. An embedded widget starts the Forum redirect in a top-level browser navigation and resumes its namespaced cart on return.
+
+#### Default Pretix guest checkout
+
+```text
+Attendee opens public shop or widget
+                  |
+             Selects ticket
+                  |
+          Pretix checkout starts
+             /           \
+       Guest checkout   Pretix customer session (optional)
+             \           /
+          Enters checkout details
+                  |
+           Confirms the order
+                  |
+             Ticket issued
+                  |
+     No Forum identity is verified
+```
+
+In the default flow, the purchaser can supply an email address without authenticating to the Forum. A Pretix customer account may or may not exist, and order email or attendee details alone do not establish a Forum identity.
+
+#### New flow for events with Forum SSO required
+
+```text
+Attendee opens enabled event shop or widget and selects ticket
+                              |
+                        Cart is retained
+                              |
+         +--------------------+---------------------+
+         |                                          |
+ Valid Forum marker                          No valid marker
+         |                                          |
+         |                                Save cart, return path,
+         |                                and single-use nonce
+         |                                          |
+         |                                Redirect to Forum SSO
+         |                                          |
+         |                              Forum authenticates account?
+         |                                   /             \
+         |                             No/cancelled          Yes
+         |                                   |               |
+         |                          Checkout stays blocked  Signed callback
+         |                                                   |
+         |                                      Check signature, nonce,
+         |                                      identity, policy, status
+         |                                         /             \
+         |                             Invalid/expired/etc.      Valid
+         |                                      |                 |
+         |                            Checkout stays blocked  Get/create Pretix
+         |                                                   customer by Forum ID
+         |                                                          |
+         +----------------------> Validate marker, cart, and linked customer
+                                            |
+                              Server-side checkout validation passes?
+                                      /                 \
+                                    No                  Yes
+                                     |                   |
+                           Checkout stays blocked   Confirm order; ticket issued
+```
+
+The Forum ID comes from the signed DiscourseConnect `external_id` claim, which is the Forum user's stable numeric database ID. The plugin will not infer identity from a typed email address or link by email alone. Control-panel SSO remains a separate flow and is not a prerequisite for attendee checkout.
+
+#### Authentication and eligibility edge cases
+
+| Situation | What happens | Recovery or operator action |
+|---|---|---|
+| Suspended or banned Forum account | A suspended account is normally stopped by Discourse before it can complete DiscourseConnect. The plugin also rejects a non-null `suspended_till` if a callback arrives. | The Forum team must resolve the suspension. Pretix password login cannot bypass the event requirement. |
+| Silenced Forum account | Discourse can authenticate a silenced user; the plugin checks the Admin API and blocks any account with non-null `silenced_till`. Other moderation actions that do not set this field are not checked by the plugin. | The Forum team must resolve the moderation state before ticket purchase. |
+| Forum account is pending activation, challenged, or otherwise unable to authenticate | Discourse does not complete the SSO exchange, so Pretix receives no valid identity and checkout remains blocked. The plugin does not independently approve unactivated accounts. | Complete the Forum's activation or account challenge, then restart checkout. |
+| User cancels Forum sign-in | Discourse returns a failed/cancelled response; the callback is rejected and the cart is not confirmed. | Restart sign-in from checkout. |
+| Privileged/organiser identity lacks signed 2FA confirmation | Checkout is rejected for organiser claims and existing Pretix staff/site-staff users when `confirmed_2fa=true` is absent. Ordinary attendees are not rejected by this plugin check solely for lacking the privileged assertion; DiscourseConnect is still asked to require 2FA. | Complete the Forum 2FA challenge. |
+| Callback is invalid, expired, replayed, or opened in another browser/session | Signature, nonce, age, and session checks fail. A nonce is single-use and valid for at most 10 minutes. If the session state is missing, the callback tells the attendee to return to the shop instead of sending them to the control-panel login page. | Restart from the event shop in the browser holding the cart. |
+| Forum Admin API is unavailable or returns malformed status data | The plugin fails closed because it cannot verify moderation status. | Retry after Forum/API connectivity or credentials are restored; operators should inspect Pretix logs. |
+| Rate-limit backend is unavailable or the callback limit is exceeded | The callback returns a temporary service/rate-limit error; no customer is linked and checkout stays blocked. | Retry after the temporary failure; operators should check the configured shared Django cache. |
+| A different Pretix customer is already signed in | Pretix rotates/flushes the customer session when switching identities. The plugin restores only the validated active cart into the new session before continuing. | The previous customer session ends; continue checkout as the Forum-authenticated customer. |
+| Forum email collides with a different Pretix identity | The plugin will not link by email. Customer creation/login is rejected unless the stable Forum ID matches the existing customer. | An organizer must resolve the Pretix customer conflict; do not merge by email without verifying identity. |
+| Organizer claim cannot resolve to exactly one managed Pretix team | Control-panel SSO is rejected before a control-panel session is established. Attendee checkout uses the Forum identity and does not grant organizer-team access. | Reconcile the configured organizer and city team; see the [troubleshooting guide](../community-team/troubleshooting.md). |
+| Attendee has an existing Pretix password session only | The required Forum marker is absent; server-side checkout validation blocks confirmation. | Use Forum sign-in from checkout. |
+
+The plugin rejects Forum states it can verify (`silenced_till` and `suspended_till`). It does not impose a separate trust-level, group-membership, or account-age rule on ordinary attendees. Forum sign-in rules such as activation requirements, account challenges, and any global 2FA policy remain controlled by Discourse. A Pretix session established before a user is silenced is not revoked automatically; the status is checked at sign-in time.
+
+### 3.2.2 Availability of Forum IDs in Pretix order data
+
+Post-event reporting can retrieve Forum IDs through Pretix's existing API; no reporting feature or additional ticket field is needed for orders created through this flow:
+
+1. Read orders for the event from the event-scoped Orders API (`/api/v1/organizers/{organizer}/events/{event}/orders/`). The order serializer includes `customer`, which is the Pretix customer `identifier` (and is null when the order has no linked customer).
+2. Read customers from the organizer Customers API (`/api/v1/organizers/{organizer}/customers/`). Each customer record includes both `identifier` and `external_identifier`.
+3. Join order `customer` to customer `identifier`; parse the plugin-owned `external_identifier` value `forum:{id}` to obtain the stable Forum user ID.
+
+The Customers API permits filtering by email, not by `external_identifier`, so a report should page through the organizer's customer records and build the identifier map (or retrieve individual customers by Pretix identifier). Use an API token with permission to read event orders and organizer customers. This ID identifies the Forum-authenticated purchaser/customer on the order; it does not prove that every separately named ticket holder or guest has their own Forum account. Orders created administratively, existing events without the requirement, and orders whose customer is absent or not linked may have no Forum ID. This confirms the data is available for purchaser-level reporting, but the report-generation implementation and export policy are outside this plugin change.
 
 ### 3.3 Backend Visibility
 
@@ -639,10 +735,10 @@ These items require human decisions or actions before the plugin can be deployed
 ### 9.1 Discourse configuration (forum admin must complete)
 
 - [ ] **Enable DiscourseConnect Provider** in Discourse admin → Settings → Login. The site setting `enable_discourse_connect_provider` must be `true`.
-- [ ] **Set the SSO secret** in Discourse to match the `sso_secret` in `pretix.cfg`. Minimum 32 characters, cryptographically random.
+- [ ] **Set the SSO secret** in Discourse to match the `sso_secret` in `pretix.cfg`. Retrieve it from [Forum Admin → DiscourseConnect provider secrets](https://forum.ansible.com/admin/config/login-and-authentication/discourseconnect?filter=discourse_connect_provider_secrets). Minimum 32 characters, cryptographically random.
 - [ ] **Restrict group creation** to Discourse admins. A user who can create a matching organiser group for an existing Pretix team can claim that team's access.
 - [ ] Run the tooling provisioner to create Forum groups and Pretix teams from its explicit city registry.
-- [ ] **Generate a Discourse Admin API key** with "All Users" scope. Record it for `pretix.cfg`.
+- [ ] **Create/retrieve the Forum API key** named `pretix-discourse-ro` on the [Forum API keys page](https://forum.ansible.com/admin/api/keys/) with **All Users** access and **Global read** scope. Store the generated key secret in `api_key` in `pretix.cfg` (the key's display name is not the secret). Set `api_username` to the Forum username that owns the key.
 - [ ] **Verify `groups` is in the DiscourseConnect provider claims.** In Discourse admin → Settings → DiscourseConnect, check that `discourse_connect_provider_claims` includes `groups`. Without this, the SSO payload will not include group memberships and team sync will silently produce no matches.
 
 ### 9.2 Pretix configuration (pretix admin must complete)
@@ -757,6 +853,12 @@ Verified against pretix source code.
 `is_staff = BooleanField(default=False, verbose_name='Is site admin')`. Gates `staff_member_required` decorator (line 153 in `permissions.py`). Grants access to site-wide admin views across all organizers.
 
 ## Appendix C: Config quick-reference
+
+For the Forum values, retrieve `sso_secret` from [DiscourseConnect provider
+secrets](https://forum.ansible.com/admin/config/login-and-authentication/discourseconnect?filter=discourse_connect_provider_secrets).
+Use the generated secret for the `pretix-discourse-ro` API key, configured
+with **All Users** access and **Global read** scope, as `api_key`; use the
+key owner's Forum username as `api_username`.
 
 ```ini
 [discourse_auth]

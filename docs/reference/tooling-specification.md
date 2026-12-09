@@ -114,7 +114,7 @@ event cities. Keep each registry section sorted by region, country, and city.
 
 ### 3.3 Master Template
 
-A hidden Pretix event (`ansible-meetup-template-v6`) that is never published. All new meetup events are cloned from it via the Pretix API's `clone_from` parameter.
+A hidden Pretix event (`ansible-meetup-template-v6`) that is never published. All new meetup events are cloned from it via the Pretix API's `clone_from` query parameter.
 
 **Template Settings (enforced on every run of day0):**
 
@@ -202,7 +202,7 @@ Pass `--pretix`, `--forum`, or both to select the reconciliation phases. At leas
      - `POST /api/v1/organizers/ansible-meetups/event_meta_properties/`
      - Payload: `{"name": "forum_topic_url", "default": "https://forum.ansible.com/c/events/8", "choices": []}`
 
-The Pretix phase also provisions the control-panel accounts named by `BOOTSTRAP_ADMIN_USERNAMES` in the auth plugin. It calls `POST /api/v1/organizers/ansible-meetups/discourse/bootstrap-users/`, an endpoint supplied by the plugin because Pretix's standard API has no user-creation endpoint. Authenticate with a Pretix site-admin token, a token belonging to the `Ansible Meetup Staff` team, a token with `organizer.teams:write` permission for the Meetup organizer, or a token with `event.settings.general:write` access to the Meetup template. The response includes each Forum username, Pretix user ID, and current `is_staff` state. Pretix's standard `/api/v1/me` endpoint only reports this flag for the authenticated user. The plugin endpoint reads it for the configured bootstrap accounts; the provisioner reports the result and warns if site-admin access still needs to be enabled manually.
+The Pretix phase also provisions the control-panel accounts named by `BOOTSTRAP_ADMIN_USERNAMES` in the auth plugin. It calls `POST /api/v1/organizers/ansible-meetups/discourse/bootstrap-users/`, an endpoint supplied by the plugin because Pretix's standard API has no user-creation endpoint. The provisioner authenticates with Pretix's team-level API token (`Authorization: Token`). The complete `--pretix` phase needs organizer permissions `organizer.settings.general:write`, `organizer.events:create`, and `organizer.teams:write`, plus event permissions `event.settings.general:write` and `event.items:write` for all events, including the template. A token belonging to `Ansible Meetup Staff` or a token scoped only to the bootstrap endpoint may not have enough permission for the full reconciliation. The endpoint itself accepts the staff-team token or team tokens with `organizer.teams:write` or template `event.settings.general:write`. The response includes each Forum username, Pretix user ID, and current `is_staff` state. Pretix's standard `/api/v1/me` endpoint only reports this flag for the authenticated user. The plugin endpoint reads it for the configured bootstrap accounts; the provisioner reports the result and warns if site-admin access still needs to be enabled manually. See the [local Pretix development guide](../community-team/contributing/pretix-discourse-auth.md#create-the-local-pretix-provisioning-token) for the local token setup procedure.
 
 **Phase 3: Pretix Template**
 
@@ -305,8 +305,8 @@ Add `--forum --organiser FORUM_USERNAME` to create a Forum topic and link it to 
 
 **Phase 2: Create Pretix Event**
 
-- `POST /api/v1/organizers/ansible-meetups/events/`
-- Payload includes the name, slug, dates, timezone, `clone_from`, and `meta_data`. With `--forum`, `meta_data` contains `forum_topic_url`; otherwise it is empty so no Forum backlink is inherited.
+- `POST /api/v1/organizers/ansible-meetups/events/?clone_from=ansible-meetup-template-v6`
+- The `clone_from` source is a query parameter. The JSON payload includes the name, slug, dates, timezone, and `meta_data`. With `--forum`, `meta_data` contains `forum_topic_url`; otherwise it is empty so no Forum backlink is inherited.
 - **MUST abort** (exit 1) if this fails.
 - If event creation fails after topic creation, attempt to delete the topic. If the result has no ID or cleanup fails, report that the operator must inspect and remove any orphan before retrying.
 - Extract `final_slug` from response (may differ from `target_slug` if Pretix appends a suffix).
@@ -415,7 +415,7 @@ Trailing slash rules:
 | `GET` | `events/{slug}/item_meta_properties` | List event item metadata properties |
 | `POST` | `events/{slug}/item_meta_properties` | Create template wallet-pass back-field property |
 | `GET` | `events` | Check existence among events visible to the configured API token |
-| `POST` | `events` | Create event (or clone from template) |
+| `POST` | `events?clone_from={template}` | Create event cloned from template |
 | `PATCH` | `events/{slug}` | Update event (publish, set name) |
 | `PATCH` | `events/{slug}/settings` | Update template checkout settings |
 | `GET` | `events/{slug}/items` | List ticket items |
@@ -500,7 +500,7 @@ The separate `meetup-pretix-discourse-auth` plugin owns SSO signature, nonce, ra
 ### Attack and Misconfiguration Model
 
 - A Pretix lookup returning an error or unknown status is never treated as proof that an event does not exist; the operation stops with `ApiError`.
-- A city slug must match `^[a-z]+$`, be registered in `CITIES`, and equal its Pretix team display-name suffix normalized with Unicode NFKD, retaining only ASCII letters and lowercasing (`New York` → `newyork`, `São Paulo` → `saopaulo`). Update and deploy this tooling registry before provisioning or event creation. The auth plugin is city agnostic and resolves existing city teams dynamically; adding a city requires no edits or release in `pretix-discourse-auth`.
+- A city slug must match `^[a-z]+$`, be registered in `CITIES`, and match its Pretix team display-name suffix normalized with Unicode NFKD, retaining only ASCII letters and lowercasing (`New York` → `newyork`, `São Paulo` → `saopaulo`). When a suffix starts with the branding prefix `Ansible `, the auth plugin also tries the suffix without that prefix (`Ansible Benelux` → `benelux`). Update and deploy this tooling registry before provisioning or event creation. The auth plugin is city agnostic and resolves existing city teams dynamically; adding a city requires no edits or release in `pretix-discourse-auth`.
 - The auth plugin accepts only exact `^meetup-organisers-([a-z]+)$` Forum group claims for city access. The Pretix phase creates or retrieves control-panel accounts for Forum usernames in the plugin's `BOOTSTRAP_ADMIN_USERNAMES` constant; an existing Pretix site administrator must manually set `is_staff` for any account that needs site-wide administration. Group claims cannot grant `is_staff`. Staff privileges also come from Pretix's `Ansible Meetup Staff` team. Organizers, staff-team members, and existing Pretix staff require a signed `confirmed_2fa=true` assertion. Every claimed organiser group must resolve to a unique Pretix team or that organizer login is denied; missing teams, duplicate teams, and normalization collisions fail closed.
 - The auth callback limits requests to 10 weighted attempts per client IP per 60 seconds; signature and nonce failures count twice. Rate-limit state uses the shared Pretix cache and fails closed if the cache is unavailable.
 - Discourse groups are reconciled by name on every provisioning run. Organiser groups are hidden (level 4), have staff-only member lists (level 3), and are managed by Forum admins; attendee groups and their member lists are staff-only (level 3). Organiser group permissions and moderator assignments are removed from every category except that group's own city subcategory. City Pretix teams are reconciled to the exact canonical event slug pattern; the Pretix-only staff team retains access to all events and is never populated by Forum claims. Provisioning errors are fatal.
@@ -682,7 +682,7 @@ The `teams` list endpoint is paginated via `pretix_list_all`. Other list endpoin
 
 ### Template Must Exist Before Event Creation
 
-`create_event.py` uses `clone_from: ansible-meetup-template-v6`. It checks that the template exists before mutation. Run `provision_environment.py` to create or reconcile it.
+`create_event.py` passes `clone_from=ansible-meetup-template-v6` as a query parameter. It checks that the template exists before mutation. Run `provision_environment.py` to create or reconcile it.
 
 ### Hardcoded Cities Registry
 
