@@ -31,6 +31,7 @@ from tools.common.ansible_events_lib import (  # noqa: E402
     ApiError,
     DISCOURSE_URL,
     INVITE_API_USERNAME,
+    LUMA_CALENDAR_URL,
     WORLD_MAP_GROUP_NAME,
     WORLD_MAP_INVITE_DESCRIPTION_PREFIX,
     normalize_discourse_invite_url,
@@ -314,7 +315,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
         <p>Open the Bullhorn category, select the bell, then choose Watching.</p>
       </article>
       <article class="community-link">
-        <a class="luma-subscribe-btn" href="https://luma.com/ansible-community" target="_blank" rel="noopener noreferrer"><svg aria-hidden="true" focusable="false" width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M19 4h-1V2h-2v2H8V2H6v2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm0 16H5V10h14v10zm0-12H5V6h14v2z"/></svg>Follow on Luma</a>
+        <a class="luma-subscribe-btn" href="{LUMA_CALENDAR_URL}" target="_blank" rel="noopener noreferrer"><svg aria-hidden="true" focusable="false" width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M19 4h-1V2h-2v2H8V2H6v2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm0 16H5V10h14v10zm0-12H5V6h14v2z"/></svg>Follow on Luma</a>
         <p>The Ansible Community calendar shares some, but not all, Ansible events.</p>
       </article>
       <article class="community-link">
