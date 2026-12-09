@@ -11,7 +11,7 @@ Use these repository-wide notes for Python tooling, registry data, and documenta
 - `docs/reference/tooling-specification.md`: operational tooling contract.
 - `docs/reference/pretix-discourse-auth-specification.md`: Pretix authentication contract.
 - `tools/common/ansible_events_lib.py`: shared tooling constants and helpers.
-- `tools/common/ansible_event_cities.py`: canonical `CityInfo` and city registry.
+- `tools/common/cities.py`: canonical `CityInfo` and city registry.
 
 ## Working rules
 

@@ -24,6 +24,26 @@ class ApiError(RuntimeError):
     """An API request failed or returned an unexpected response."""
 
 
+def normalize_discourse_invite_url(value: Any) -> str | None:
+    """Normalize a relative invite URL and reject links outside the Forum invite path."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    forum_url = urlparse(DISCOURSE_URL)
+    normalized_url = urljoin(f"{DISCOURSE_URL.rstrip('/')}/", value.strip())
+    parsed_url = urlparse(normalized_url)
+    if (
+        parsed_url.scheme != forum_url.scheme
+        or parsed_url.netloc.casefold() != forum_url.netloc.casefold()
+        or parsed_url.username is not None
+        or parsed_url.password is not None
+        or parsed_url.query
+        or parsed_url.fragment
+        or not re.fullmatch(r"/invites/[A-Za-z0-9_-]+/?", parsed_url.path)
+    ):
+        return None
+    return normalized_url
+
+
 def run_cli(action: Callable[[], None]) -> None:
     """Run a CLI action and translate API failures into one friendly error."""
     try:
