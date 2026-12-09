@@ -18,11 +18,12 @@ dev = [
 docs = [
     "mkdocs>=1.6",
     "mkdocs-ansible>=0.1",
-    "zensical>=0.1.5",
+    "zensical>=0.1.4",
 ]
 
 [tool.uv]
 package = false
+exclude-newer = "1 week"
 
 [tool.ruff]
 line-length = 120
