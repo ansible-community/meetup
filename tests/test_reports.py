@@ -14,7 +14,7 @@ from tools.common.ansible_events_lib import (
 from tools.common.cities import ARCHIVED_CITIES, CITIES
 from tools.common import reporting
 from tools.meetup_pro import meetup_list_groups
-from tools.reports import audit_attendees, audit_organisers, generate_all
+from tools.reports import audit_attendees, audit_organisers, generate_all, luma
 
 
 def test_city_coverage_counts_only_active_registry_groups() -> None:
@@ -51,6 +51,27 @@ def test_progress_overview_labels_coverage_as_registered_cities() -> None:
     assert "Cities with attendee group members" in overview
     assert "of registered cities" in overview
     assert "Meetup Pro source groups" not in overview
+
+
+def test_luma_contact_growth_chart_uses_shared_daily_graph_legend_styles() -> None:
+    chart = luma._luma_contact_growth_chart(
+        [
+            {
+                "Month (UTC)": "December 2026",
+                "Records created": "3",
+                "Cumulative current records": "8",
+            }
+        ]
+    )
+
+    assert "<title>Luma contact record growth and cumulative total</title>" in chart
+    assert 'class="daily-chart"' in chart
+    assert 'class="series-new"' in chart
+    assert 'class="series-cumulative"' in chart
+    assert 'class="cumulative-axis"' in chart
+    assert "<circle" not in chart
+    assert chart.count('class="grid-line"') == 4
+    assert chart.count('class="cumulative-axis-label"') == 5
 
 
 def test_list_discourse_groups_paginates_and_keeps_empty_group_directory(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -907,6 +928,51 @@ def test_generate_all_collects_before_writing_and_uses_shared_timestamp(
             "migrated_badge_award_count": 0,
         }
     ]
+    monkeypatch.setattr(
+        luma,
+        "collect_report_data",
+        lambda: {
+            "status": "available",
+            "generated_at": "2026-12-03T16:00:00+00:00",
+            "calendar_events": {
+                "record_count": 1,
+                "managed_event_count": 1,
+                "platform_counts": {"luma": 1},
+                "event_references": [
+                    {
+                        "name": "Community Event",
+                        "event_id": "evt-safe",
+                        "url": "https://luma.com/community-event",
+                        "start_at": "2026-12-20T18:00:00Z",
+                        "timezone": "Europe/London",
+                        "platform": "luma",
+                        "access": "manage",
+                    }
+                ],
+            },
+            "calendar_contacts": {
+                "record_count": 2,
+                "contact_created_month_counts": {"2026-11": 1, "2026-12": 1},
+            },
+            "guest_attribution": {
+                "guest_records_scanned": 2,
+                "guests_with_attribution_params": 1,
+                "event_summaries": [
+                    {
+                        "event_id": "evt-safe",
+                        "name": "Community Event",
+                        "url": "https://luma.com/community-event",
+                        "start_at": "2026-12-20T18:00:00Z",
+                        "timezone": "Europe/London",
+                        "guest_records_scanned": 2,
+                        "guests_with_attribution_params": 1,
+                        "attribution_param_key_counts": {"utm_source": 1},
+                        "attribution_value_counts": {"utm_source": {"meetup": 1}},
+                    }
+                ],
+            },
+        },
+    )
     monkeypatch.setattr(generate_all, "list_discourse_groups", lambda: [{"name": "groups"}])
     monkeypatch.setattr(
         generate_all,
@@ -999,10 +1065,71 @@ def test_generate_all_collects_before_writing_and_uses_shared_timestamp(
     assert 'href="#world-map-tracking-group"' in content
     assert 'href="#attendee-groups"' in content
     assert "Attendee groups and badges" in content
+    assert 'href="#dashboard">Dashboard</a>' in content
+    assert "Luma progress snapshot" in content
+    assert "Luma contact record growth and cumulative total" in content
+    assert "Luma calendar events" in content
+    assert "Luma managed-event guest aggregates" in content
+    assert 'href="https://luma.com/community-event"' in content
+    assert "utm_source=meetup: 1" in content
+    assert content.index('href="#luma-contact-growth"') < content.index('href="#luma-calendar-events"')
+    dashboard_start = content.index('<section class="progress-overview dashboard"')
+    contents_start = content.index('<nav id="table-of-contents"')
+    migrated_start = content.index('<section aria-labelledby="migrated-attendees">')
+    assert content.index('<h2 id="dashboard-heading">Dashboard</h2>', dashboard_start) < contents_start
+    assert "Luma contact record growth and cumulative total" in content[dashboard_start:contents_start]
+    assert content[:contents_start].rstrip().endswith("</section>")
+    assert contents_start < migrated_start
+    luma_chart_start = content.index('<h4 id="luma-contact-growth-heading">')
+    luma_chart_end = content.index("</svg></div>", luma_chart_start)
+    luma_legend = content.index('<ul class="graph-legend" aria-label="Luma contact chart series">')
+    assert luma_chart_end < luma_legend
     assert 'href="#attendee-badges"' not in content
     assert content.index('href="#migrated-attendees"') < content.index('href="#attendee-groups"')
     assert content.count("<!doctype html>") == 1
+    assert "Luma calendar dashboard" not in content
     assert attendee_calls == [[MIGRATED_GROUP_NAME], ["meetup-attendee-london"]]
+
+
+def test_collect_luma_report_data_requires_confirmed_calendar_scope(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tools.reports import inspect_luma_api
+
+    report_data = {
+        "generated_at": "2026-12-05T12:00:00+00:00",
+        "target_calendar": {"key_matches_calendar": True},
+    }
+    calls: list[dict[str, object]] = []
+
+    def discover(**kwargs: object) -> dict[str, object]:
+        calls.append(kwargs)
+        return report_data
+
+    monkeypatch.setenv("LUMA_API_KEY", "safe-test-key")
+    monkeypatch.setattr(inspect_luma_api, "discover", discover)
+
+    result = luma.collect_report_data()
+
+    assert result["status"] == "available"
+    assert result["target_calendar"]["key_matches_calendar"] is True
+    assert calls == [
+        {
+            "api_key": "safe-test-key",
+            "calendar_url": inspect_luma_api.DEFAULT_CALENDAR_URL,
+            "include_contacts": False,
+            "contact_search_terms": [],
+            "guest_event_ids": set(),
+            "include_report_aggregates": True,
+        }
+    ]
+
+    monkeypatch.setattr(
+        inspect_luma_api,
+        "discover",
+        lambda **_kwargs: {"api_probe": "stopped: API key scope does not match the requested calendar"},
+    )
+    unavailable = luma.collect_report_data()
+    assert unavailable["status"] == "unavailable"
+    assert "scope does not match" in unavailable["reason"]
 
 
 def test_generate_all_refuses_existing_output_before_api_requests(
@@ -1036,6 +1163,7 @@ def test_generate_all_api_failure_does_not_write_partial_reports(
             "migrated_badge_award_count": 0,
         }
     ]
+    monkeypatch.setattr(luma, "collect_report_data", lambda: {"status": "unavailable"})
     monkeypatch.setattr(generate_all, "list_discourse_groups", lambda: [{"name": "groups"}])
     monkeypatch.setattr(
         generate_all,

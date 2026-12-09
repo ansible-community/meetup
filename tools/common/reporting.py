@@ -347,16 +347,23 @@ def render_html_report(
     *,
     generated_at: dt.datetime,
     overview_html: str = "",
+    overview_toc: tuple[str, str] | None = None,
     top_sections: list[ReportSection] | None = None,
     reading_notes: list[str] | None = None,
 ) -> str:
     """Render report sections with optional overview, reading notes, and top sections."""
     generated_display = generated_at.astimezone(dt.UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
     all_sections = [*(top_sections or []), *sections]
-    toc = "\n".join(
+    toc_items = (
+        [f'<li><a href="#{html.escape(overview_toc[0], quote=True)}">{html.escape(overview_toc[1])}</a></li>']
+        if overview_toc
+        else []
+    )
+    toc_items.extend(
         f'<li><a href="#{html.escape(section.anchor, quote=True)}">{html.escape(section.title)}</a></li>'
         for section in all_sections
     )
+    toc = "\n".join(toc_items)
     rendered_sections = "\n".join(_render_section(section) for section in sections)
     rendered_top_sections = "\n".join(_render_section(section) for section in (top_sections or []))
     reading_notes_html = (
@@ -405,6 +412,8 @@ def render_html_report(
     .report-reading-guide h2 {{ margin-bottom: .35rem; }}
     .report-reading-guide ul {{ margin-top: .25rem; }}
     .progress-overview {{ margin: 1.5rem 0; }}
+    .dashboard > .progress-overview > h3 {{ font-size: 1.5em; }}
+    .dashboard .progress-graph > h4 {{ font-size: 1.17em; }}
     .metric-grid {{ display: grid; gap: .75rem; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); }}
     .metric-card {{ background: #f8f9fa; border: 1px solid #d5d8dc; border-radius: .5rem; padding: .9rem 1rem; }}
     .metric-label {{ color: #4b5563; font-size: .85rem; margin: 0; }}

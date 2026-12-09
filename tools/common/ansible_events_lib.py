@@ -5,7 +5,7 @@ import os
 import re
 import sys
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode, urljoin, urlparse
 
@@ -83,6 +83,13 @@ EVENT_SLUG_RE = re.compile(rf"^([a-z]+)-({'|'.join(MONTH_SLUGS)})-[0-9]{{4}}$")
 API_REQUEST_TIMEOUT_SECONDS = 10
 DISCOURSE_429_MAX_RETRIES = 3
 API_CONNECTION_MAX_RETRIES = 3
+LUMA_API_BASE_URL = "https://public-api.luma.com"
+LUMA_CALENDAR_URL = "https://luma.com/ansible-community"
+LUMA_API_REQUEST_TIMEOUT_SECONDS = 20
+LUMA_MIN_REQUEST_INTERVAL_SECONDS = 0.35
+LUMA_HTTP_USER_AGENT = "Ansible-Luma-Community-Tools/1.0"
+LUMA_PAGE_SIZE = 100
+LUMA_MAX_PAGES = 1_000
 
 # --- Pretix template ---
 TEMPLATE_SLUG = "ansible-meetup-template-v6"
@@ -98,6 +105,171 @@ ORGANISER_PERMISSIONS: list[str] = [
 
 # --- Security ---
 RTBF_EMAIL_SUFFIX = "@anonymized.invalid"
+
+
+class LumaApiClient:
+    """Shared paced Luma client for read-only reports."""
+
+    def __init__(self, api_key: str | None) -> None:
+        self.api_key = api_key
+        self.session = requests.Session()
+        self.session.headers.update({"Accept": "application/json", "User-Agent": LUMA_HTTP_USER_AGENT})
+        self.last_request_at = 0.0
+        self.request_count = 0
+        self.latest_rate_limit_headers: dict[str, str] = {}
+
+    def request(
+        self,
+        method: str,
+        endpoint: str,
+        *,
+        params: Any = None,
+        payload: dict[str, Any] | None = None,
+        authenticated: bool = True,
+    ) -> requests.Response:
+        """Make a paced Luma request, retrying only safe transient failures."""
+        method_upper = method.upper()
+        parsed = urlparse(endpoint)
+        if parsed.scheme:
+            url = endpoint
+        else:
+            path = endpoint if endpoint.startswith("/") else f"/{endpoint}"
+            url = f"{LUMA_API_BASE_URL}{path}"
+        parsed_url = urlparse(url)
+        if (
+            parsed_url.hostname != "public-api.luma.com"
+            or parsed_url.scheme != "https"
+            or parsed_url.username is not None
+            or parsed_url.password is not None
+            or parsed_url.port not in (None, 443)
+        ):
+            raise ApiError("Refusing to request a URL outside public-api.luma.com")
+
+        if authenticated and not self.api_key:
+            raise ApiError("LUMA_API_KEY is required for authenticated Luma requests")
+        request_headers = {"x-luma-api-key": self.api_key} if authenticated and self.api_key else {}
+        for attempt in range(API_CONNECTION_MAX_RETRIES + 1):
+            self._pace()
+            self.request_count += 1
+            try:
+                response = self.session.request(
+                    method_upper,
+                    url,
+                    params=params,
+                    json=payload,
+                    headers=request_headers,
+                    timeout=LUMA_API_REQUEST_TIMEOUT_SECONDS,
+                    allow_redirects=False,
+                )
+            except requests.RequestException as exc:
+                if method_upper != "GET" or attempt == API_CONNECTION_MAX_RETRIES:
+                    raise ApiError(f"Luma {method_upper} request failed ({type(exc).__name__})") from None
+                delay = min(2**attempt, 30)
+                logger.warning(
+                    "Transient Luma connection failure; retrying in %.1f seconds (%d/%d)",
+                    delay,
+                    attempt + 1,
+                    API_CONNECTION_MAX_RETRIES,
+                )
+                time.sleep(delay)
+                continue
+            finally:
+                self.last_request_at = time.monotonic()
+
+            self.latest_rate_limit_headers = {
+                key: response.headers[key]
+                for key in ("X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset")
+                if key in response.headers
+            }
+            if response.status_code == 429 and attempt < API_CONNECTION_MAX_RETRIES:
+                retry_after = response.headers.get("Retry-After")
+                try:
+                    delay = max(60.0, float(retry_after)) if retry_after is not None else 60.0
+                except ValueError:
+                    delay = 60.0
+                logger.warning(
+                    "Luma rate limit reached; retrying in %.1f seconds (%d/%d)",
+                    delay,
+                    attempt + 1,
+                    API_CONNECTION_MAX_RETRIES,
+                )
+                time.sleep(delay)
+                continue
+            if response.status_code >= 500 and method_upper == "GET" and attempt < API_CONNECTION_MAX_RETRIES:
+                delay = min(2**attempt, 30)
+                logger.warning(
+                    "Luma server error; retrying in %.1f seconds (%d/%d)",
+                    delay,
+                    attempt + 1,
+                    API_CONNECTION_MAX_RETRIES,
+                )
+                time.sleep(delay)
+                continue
+            return response
+        raise ApiError(f"Luma {method_upper} exhausted retry attempts")
+
+    def _pace(self) -> None:
+        elapsed = time.monotonic() - self.last_request_at
+        delay = LUMA_MIN_REQUEST_INTERVAL_SECONDS - elapsed
+        if self.last_request_at and delay > 0:
+            time.sleep(delay)
+
+
+def nested_dicts(value: Any) -> list[dict[str, Any]]:
+    """Return dictionaries nested in a JSON-like API value."""
+    found: list[dict[str, Any]] = []
+    if isinstance(value, dict):
+        found.append(value)
+        for child in value.values():
+            found.extend(nested_dicts(child))
+    elif isinstance(value, list):
+        for child in value:
+            found.extend(nested_dicts(child))
+    return found
+
+
+def luma_calendar_ids(response: dict[str, Any]) -> set[str]:
+    """Find calendar API IDs in nested Luma entity responses."""
+    return {
+        value
+        for item in nested_dicts(response)
+        for key in ("calendar_api_id", "calendar_id", "api_id", "id")
+        if isinstance((value := item.get(key)), str) and value.startswith("cal-")
+    }
+
+
+def iter_luma_pages(
+    fetch_page: Callable[[Any], dict[str, Any]],
+    base_params: dict[str, Any] | list[tuple[str, Any]],
+    *,
+    resource: str,
+    page_limit: int = LUMA_MAX_PAGES,
+) -> Iterator[dict[str, Any]]:
+    """Yield cursor-paginated Luma responses with a shared loop and safety limit."""
+    cursor: str | None = None
+    seen_cursors: set[str] = set()
+    for _ in range(page_limit):
+        if isinstance(base_params, dict):
+            request_params = {**base_params, "pagination_limit": LUMA_PAGE_SIZE}
+            if cursor:
+                request_params["pagination_cursor"] = cursor
+        else:
+            request_params = [*base_params, ("pagination_limit", LUMA_PAGE_SIZE)]
+            if cursor:
+                request_params.append(("pagination_cursor", cursor))
+        response = fetch_page(request_params)
+        yield response
+        next_cursor = response.get("next_cursor")
+        if isinstance(next_cursor, str) and next_cursor:
+            if next_cursor in seen_cursors:
+                raise ApiError(f"Luma {resource} pagination returned a repeated cursor")
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+            continue
+        if response.get("has_more") is True:
+            raise ApiError(f"Luma {resource} reports more pages but returned no cursor")
+        return
+    raise ApiError(f"Luma {resource} pagination exceeded the safety limit of {page_limit} pages")
 
 
 class ApiClient:
