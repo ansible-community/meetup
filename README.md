@@ -14,6 +14,8 @@ Choose the guide for your role:
 - [Ansible Community Team](https://docs.ansible.com/projects/meetup/en/latest/community-team/index.html)
   members can provision a city, manage organiser access, and create events.
 
+Registration for events created from the current Pretix template requires an Ansible Forum account. The [attendee RSVP guide](https://docs.ansible.com/projects/meetup/en/latest/attendees/find-and-rsvp.html) explains how sign-in returns you to checkout.
+
 The guides also explain how to contribute updates to this upstream community
 documentation. Start at the [documentation home](https://docs.ansible.com/projects/meetup/en/latest/)
 to browse all topics and reference material.

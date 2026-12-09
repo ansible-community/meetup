@@ -69,6 +69,10 @@ nav:
       - Managing organisers: community-team/managing-organisers.md
       - Community reports: community-team/reports.md
       - Troubleshooting: community-team/troubleshooting.md
+      - Contributing:
+          - community-team/contributing/index.md
+          - Run Pretix from source: community-team/contributing/pretix-source.md
+          - Develop the Pretix auth plugin: community-team/contributing/pretix-discourse-auth.md
       - Meetup Pro:
           - community-team/meetup-pro/member-migration.md
           - community-team/meetup-pro/exporting-groups.md

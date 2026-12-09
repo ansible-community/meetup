@@ -11,7 +11,7 @@ Ansible Meetups are community-led events where people learn about Ansible, share
 
 ## How the event services work
 
-The **Ansible Community Forum** is the home for event information and discussion. Each event has a Forum topic that acts as its canonical event page. The topic links to **Pretix** for free RSVP; Pretix stores a backlink to the Forum topic for context. Event details do not synchronize between the services. The production registration service is [rsvp.ansible.com](https://rsvp.ansible.com).
+The **Ansible Community Forum** is the home for event information and discussion. Each event has a Forum topic that acts as its canonical event page. The topic links to **Pretix** for free RSVP; Pretix stores a backlink to the Forum topic for context. Attendees sign in with their Forum account during registration. Event details do not synchronize between the services. The production registration service is [rsvp.ansible.com](https://rsvp.ansible.com).
 
 Organisers keep the Forum topic current and use Pretix for registration-related tasks such as attendee lists and check-in. The Ansible Community Team provisions city spaces, creates event records, and manages access to shared services.
 

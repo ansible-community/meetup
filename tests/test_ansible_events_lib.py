@@ -1165,6 +1165,7 @@ class TestProvisioningPermissions:
         monkeypatch.setattr(provision_environment, "reconcile_pretix_event_settings", lambda *_: None)
         monkeypatch.setattr(provision_environment, "reconcile_template_ticket", lambda: None)
         monkeypatch.setattr(provision_environment, "reconcile_template_item_meta_property", lambda: None)
+        monkeypatch.setattr(provision_environment, "reconcile_template_checkout_sso", lambda: None)
 
         provision_environment.reconcile_pretix_template([])
 
@@ -1174,6 +1175,7 @@ class TestProvisioningPermissions:
         assert payload["live"] is False
         assert payload["is_public"] is False
         assert payload["timezone"] == "UTC"
+        assert payload["plugins"] == [provision_environment.DISCOURSE_AUTH_PLUGIN]
         assert "is_template" not in payload
 
     def test_existing_template_does_not_require_api_unsupported_marker(self, monkeypatch):
@@ -1186,6 +1188,7 @@ class TestProvisioningPermissions:
         monkeypatch.setattr(provision_environment, "reconcile_pretix_event_settings", lambda *_: None)
         monkeypatch.setattr(provision_environment, "reconcile_template_ticket", lambda: None)
         monkeypatch.setattr(provision_environment, "reconcile_template_item_meta_property", lambda: None)
+        monkeypatch.setattr(provision_environment, "reconcile_template_checkout_sso", lambda: None)
 
         provision_environment.reconcile_pretix_template(
             [
@@ -1194,9 +1197,68 @@ class TestProvisioningPermissions:
                     "live": False,
                     "is_public": False,
                     "timezone": "UTC",
+                    "plugins": [provision_environment.DISCOURSE_AUTH_PLUGIN],
                 }
             ]
         )
+
+    def test_template_checkout_sso_reconciles_enabled_setting(self, monkeypatch):
+        from tools.environment import provision_environment
+
+        requests = []
+        settings = {provision_environment.CHECKOUT_SSO_SETTING: False}
+
+        def request(method, endpoint, payload=None):
+            requests.append((method, endpoint, payload))
+            if method == "PATCH":
+                settings.update(payload)
+            return settings.copy()
+
+        monkeypatch.setattr(provision_environment, "pretix_req", request)
+        provision_environment.reconcile_template_checkout_sso()
+
+        assert requests == [
+            ("GET", f"events/{provision_environment.TEMPLATE_SLUG}/settings", None),
+            (
+                "PATCH",
+                f"events/{provision_environment.TEMPLATE_SLUG}/settings",
+                {provision_environment.CHECKOUT_SSO_SETTING: True},
+            ),
+        ]
+
+    def test_template_plugins_preserve_existing_and_enable_discourse_auth(self, monkeypatch):
+        from tools.environment import provision_environment
+
+        requests = []
+        event = {
+            "slug": provision_environment.TEMPLATE_SLUG,
+            "live": False,
+            "is_public": False,
+            "timezone": "UTC",
+            "plugins": ["pretix_other_plugin"],
+        }
+
+        def request(method, endpoint, payload=None):
+            requests.append((method, endpoint, payload))
+            if method == "PATCH":
+                event.update(payload)
+            return event.copy()
+
+        monkeypatch.setattr(provision_environment, "pretix_req", request)
+        monkeypatch.setattr(provision_environment, "reconcile_pretix_event_settings", lambda *_: None)
+        monkeypatch.setattr(provision_environment, "reconcile_template_item_meta_property", lambda: None)
+        monkeypatch.setattr(provision_environment, "reconcile_template_ticket", lambda: None)
+        monkeypatch.setattr(provision_environment, "reconcile_template_checkout_sso", lambda: None)
+
+        provision_environment.reconcile_pretix_template([event.copy()])
+
+        assert requests == [
+            (
+                "PATCH",
+                f"events/{provision_environment.TEMPLATE_SLUG}",
+                {"plugins": ["pretix_discourse_auth", "pretix_other_plugin"]},
+            )
+        ]
 
     def test_pretix_teams_do_not_require_pretix_two_factor_authentication(self, monkeypatch, caplog):
         import logging
