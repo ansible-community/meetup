@@ -49,6 +49,14 @@ uv run python -m tools.environment.update_meetup_invite_expiry --apply
 
 The preview is the default. The updater includes pending and expired reusable links, validates their exact group grants, and changes only `expires_at`. Extending an expired link can make it redeemable again if it was not separately invalidated. Exhausted links are not returned by Discourse's pending/expired invite lists and cannot be updated by this script.
 
+To generate the current JavaScript invite-code-to-city map for the Forum invite theme, set `DISCOURSE_API_KEY` and run:
+
+```console
+uv run python -m tools.environment.generate_invite_city_map
+```
+
+The read-only command validates the complete pending invite list and both registered invite sources for every active city before printing the map. Paste the output into the [Forum theme common JavaScript editor](https://forum.ansible.com/admin/customize/themes/20/common/js/edit).
+
 ## Bootstrap Pretix control-panel access
 
 The provisioner creates or retrieves Pretix control-panel accounts for the Forum usernames in the auth plugin's `BOOTSTRAP_ADMIN_USERNAMES` constant. It uses a plugin API endpoint because Pretix's standard API does not expose user creation. The provisioned accounts are linked to stable Forum user IDs and can sign in with Forum SSO. This is separate from the Pretix customer account created for ticket checkout.
