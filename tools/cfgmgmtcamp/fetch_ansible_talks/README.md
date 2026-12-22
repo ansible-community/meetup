@@ -12,6 +12,10 @@ uv run python tools/cfgmgmtcamp/fetch_ansible_talks/fetch_ansible_talks.py
 
 # Create a copyable table for a Forum event post
 uv run python tools/cfgmgmtcamp/fetch_ansible_talks/fetch_ansible_talks.py --format markdown
+
+# Omit the time and room columns while those details are still changing
+uv run python tools/cfgmgmtcamp/fetch_ansible_talks/fetch_ansible_talks.py \
+  --format markdown --omit-time-and-room
 ```
 
 The script defaults to the CfgMgmtCamp Ghent 2027 schedule. Use `--schedule-url` to fetch another schedule:
@@ -32,18 +36,27 @@ The `--format markdown` option prints one row per Ansible track talk, with the t
 | 2027-02-01 | 14:00 | B.1.011 | [Unified Collection Testing Strategy for Red Hat Maintained Certified Collections](https://cfp.cfgmgmtcamp.org/ghent2027/talk/KEN9ZY/) | Daniel Brennand |
 ```
 
+Add `--omit-time-and-room` to leave out the time and room columns:
+
+```markdown
+| Date | Talk | Speaker(s) |
+| --- | --- | --- |
+| 2027-02-01 | [Unified Collection Testing Strategy for Red Hat Maintained Certified Collections](https://cfp.cfgmgmtcamp.org/ghent2027/talk/KEN9ZY/) | Daniel Brennand |
+```
+
 ## Command Line Reference
 
 | Option               | Default                                               | Description                             |
 | -------------------- | ----------------------------------------------------- | --------------------------------------- |
 | `--schedule-url URL` | `https://cfp.cfgmgmtcamp.org/ghent2027/schedule.json` | Schedule JSON URL to retrieve.          |
 | `--format FORMAT`    | `json`                                                | Output as `json` or a `markdown` table. |
+| `--omit-time-and-room` | Off                                                  | With Markdown output, omit the time and room columns. |
 
-The table includes the date, start time, room, linked talk title, and speakers. JSON output also includes the abstract and other available talk metadata.
+By default, the table includes the date, start time, room, linked talk title, and speakers. JSON output also includes the abstract and other available talk metadata.
 
-## Social Media Report
+## Social Media Posts
 
-The [CfgMgmtCamp social posts skill](../../../.agents/skills/cfgmgmtcamp-social-posts/SKILL.md) uses the JSON output to create platform-specific posts. The current 2027 report is [cfgmgmtcamp2027_ansible_social_posts.md](cfgmgmtcamp2027_ansible_social_posts.md).
+The [CfgMgmtCamp social posts skill](../../../.agents/skills/cfgmgmtcamp-social-posts/SKILL.md) uses the JSON output to create platform-specific posts. It writes the generated report to `tools/cfgmgmtcamp/fetch_ansible_talks/cfgmgmtcamp2027_ansible_social_posts.md`.
 
 ## Requirements
 

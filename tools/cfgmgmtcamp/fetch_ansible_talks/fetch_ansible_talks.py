@@ -14,23 +14,31 @@ SCHEDULE_URL = "https://cfp.cfgmgmtcamp.org/ghent2027/schedule.json"
 REQUEST_TIMEOUT_SECONDS = 30
 
 
-def markdown_table(talks: list[dict[str, Any]]) -> str:
+def markdown_table(talks: list[dict[str, Any]], include_time_and_room: bool = True) -> str:
     """Format talks as a Markdown table for a Forum event post.
 
     Args:
         talks: Talk records from the schedule.
+        include_time_and_room: Whether to include the start time and room columns.
 
     Returns:
         A Markdown table with one row per talk.
     """
-    rows = ["| Date | Time | Room | Talk | Speaker(s) |", "| --- | --- | --- | --- | --- |"]
+    columns = ["Date"]
+    if include_time_and_room:
+        columns.extend(("Time", "Room"))
+    columns.extend(("Talk", "Speaker(s)"))
+    rows = ["| " + " | ".join(columns) + " |", "| " + " | ".join("---" for _ in columns) + " |"]
     for talk in talks:
         title = str(talk.get("title", "")).replace("|", r"\|").replace("\n", " ")
         url = str(talk.get("url", ""))
         if url:
             title = f"[{title}]({url})"
         speakers = ", ".join(str(name).replace("|", r"\|") for name in talk.get("speakers", []))
-        cells = [talk.get("date", ""), talk.get("start", ""), talk.get("room", ""), title, speakers]
+        cells = [talk.get("date", "")]
+        if include_time_and_room:
+            cells.extend((talk.get("start", ""), talk.get("room", "")))
+        cells.extend((title, speakers))
         rows.append("| " + " | ".join(str(cell).replace("|", r"\|").replace("\n", " ") for cell in cells) + " |")
     return "\n".join(rows)
 
@@ -126,6 +134,11 @@ def main() -> int:
         default="json",
         help="Output format (default: json)",
     )
+    parser.add_argument(
+        "--omit-time-and-room",
+        action="store_true",
+        help="Omit time and room columns from Markdown table output",
+    )
     args = parser.parse_args()
 
     try:
@@ -135,7 +148,7 @@ def main() -> int:
         return 1
 
     if args.format == "markdown":
-        print(markdown_table(talks))
+        print(markdown_table(talks, include_time_and_room=not args.omit_time_and_room))
     else:
         print(json.dumps({"source": args.schedule_url, "talks": talks}, ensure_ascii=False, indent=2))
     return 0
