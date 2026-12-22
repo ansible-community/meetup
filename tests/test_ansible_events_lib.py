@@ -1007,6 +1007,7 @@ class TestLumaApiBehavior:
         from tools.events import sync_luma
         from tools.common import ansible_events_lib
 
+        monkeypatch.setattr(sync_luma.LUMA_CLIENT, "api_key", "test-key")
         monkeypatch.setattr(ansible_events_lib, "LUMA_MIN_REQUEST_INTERVAL_SECONDS", 0)
         sleep = Mock()
         monkeypatch.setattr(ansible_events_lib.time, "sleep", sleep)
@@ -1026,6 +1027,7 @@ class TestLumaApiBehavior:
         from tools.events import sync_luma
         from tools.common import ansible_events_lib
 
+        monkeypatch.setattr(sync_luma.LUMA_CLIENT, "api_key", "test-key")
         monkeypatch.setattr(ansible_events_lib, "LUMA_MIN_REQUEST_INTERVAL_SECONDS", 0)
         sleep = Mock()
         monkeypatch.setattr(ansible_events_lib.time, "sleep", sleep)
