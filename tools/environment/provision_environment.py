@@ -36,8 +36,8 @@ from tools.common.ansible_events_lib import (
     ORGANIZERS_GROUP_RE,
     ORGANISERS_GROUP_PREFIX,
     ORGANISER_PERMISSIONS,
-    PASSBOOK_BACKFIELD_DEFAULT,
-    PASSBOOK_BACKFIELD_PROPERTY,
+    PRETIX_CHECKOUT_SSO_SETTING,
+    PRETIX_DISCOURSE_AUTH_PLUGIN,
     STAFF_TEAM_NAME,
     GROUP_VISIBILITY_OWNERS_ONLY,
     GROUP_VISIBILITY_STAFF_ONLY,
@@ -82,8 +82,6 @@ def log_check(message: str, *args: Any) -> None:
     logger.info("%s  " + message, " " * _LOG_INDENT, *args)
 
 
-DISCOURSE_AUTH_PLUGIN = "pretix_discourse_auth"
-CHECKOUT_SSO_SETTING = "pretix_discourse_auth_require_checkout_sso"
 BOOTSTRAP_USERS_ENDPOINT = "discourse/bootstrap-users/"
 
 
@@ -528,67 +526,17 @@ def log_resource_status(
         log_check("%s %s: %s", marker, field, label)
 
 
-def is_pretix_choice_error(error: ApiError, field: str) -> bool:
-    """Return whether Pretix rejected a setting because its choice list is empty."""
-    message = str(error)
-    return "failed: 400 " in message and f'"{field}"' in message and "not a valid choice" in message
-
-
-def reconcile_pretix_event_settings(
-    event_slug: str,
-    desired: Mapping[str, Any],
-    preflight_fields: tuple[str, ...] = (),
-) -> None:
-    """Patch selected fields before reading settings, then reconcile and verify the rest.
-
-    Pretix builds the ``name_scheme`` API choices from a generator. On supported
-    Pretix versions, reading event settings can consume that generator in the API
-    worker, causing a later PATCH on that worker to reject even valid choices.
-    Applying ``name_scheme`` first avoids triggering that request sequence. If a
-    previous run already applied it, the API may reject the redundant PATCH; in
-    that case, a read-back confirms whether the desired value is already stored.
-    """
+def reconcile_pretix_event_settings(event_slug: str, desired: Mapping[str, Any]) -> None:
+    """Patch changed Pretix event settings and verify the complete desired set."""
     endpoint = f"events/{event_slug}/settings"
-    preflight_status: dict[str, str] = {}
-    before: dict[str, Any] | None = None
-    for field in preflight_fields:
-        if field not in desired:
-            raise ApiError(f"Pretix preflight setting {field!r} is missing from desired settings")
-        try:
-            pretix_req("PATCH", endpoint, {field: desired[field]})
-        except ApiError as exc:
-            if not is_pretix_choice_error(exc, field):
-                raise
-            before = pretix_req("GET", endpoint)
-            if field not in before or not same_configuration_value(field, before[field], desired[field]):
-                raise ApiError(
-                    f"Pretix rejected event setting {field!r} and its current value still differs; "
-                    "retry after restarting the Pretix API worker"
-                ) from exc
-            preflight_status[field] = "Already configured"
-        else:
-            preflight_status[field] = "Applied before settings read"
-
-    if before is None:
-        before = pretix_req("GET", endpoint)
-    for field in preflight_fields:
-        if field not in before or not same_configuration_value(field, before[field], desired[field]):
-            raise ApiError(f"Pretix event {event_slug!r} did not reconcile setting {field!r}")
+    before = pretix_req("GET", endpoint)
     changes = {
         field: value
         for field, value in desired.items()
-        if field not in preflight_fields
         if field not in before or not same_configuration_value(field, before[field], value)
     }
     if not changes:
-        log_resource_status(
-            f"Template {event_slug} settings",
-            {field: value for field, value in desired.items() if field not in preflight_fields},
-            before,
-        )
-        for field, status in preflight_status.items():
-            marker = "✅" if status == "Already configured" else "🟡"
-            log_check("%s Pretix event setting: %s", marker, field.replace("_", " "))
+        log_resource_status(f"Pretix event {event_slug} settings", desired, before)
         return
 
     after = pretix_req("PATCH", endpoint, changes)
@@ -599,14 +547,7 @@ def reconcile_pretix_event_settings(
     for field, value in desired.items():
         if field not in after or not same_configuration_value(field, after[field], value):
             raise ApiError(f"Pretix event {event_slug!r} did not reconcile setting {field!r}")
-    log_resource_status(
-        f"Template {event_slug} settings",
-        {field: value for field, value in desired.items() if field not in preflight_fields},
-        before,
-    )
-    for field, status in preflight_status.items():
-        marker = "✅" if status == "Already configured" else "🟡"
-        log_check("%s Pretix event setting: %s", marker, field.replace("_", " "))
+    log_resource_status(f"Pretix event {event_slug} settings", desired, before)
 
 
 def reconcile_pretix_mapping(
@@ -751,7 +692,7 @@ def reconcile_pretix_meta_property() -> None:
     reconcile_pretix_mapping(f"event_meta_properties/{property_id}", "forum_topic_url metadata property", desired, prop)
 
 
-def reconcile_template_ticket() -> None:
+def reconcile_template_ticket() -> int:
     """Ensure the template has its standard RSVP item and a 100-ticket quota."""
     item_endpoint = f"events/{TEMPLATE_SLUG}/items"
     items = pretix_list_all(item_endpoint)
@@ -802,42 +743,12 @@ def reconcile_template_ticket() -> None:
         if any(created.get(field) != value for field, value in quota_desired.items()):
             raise ApiError(f"Pretix template quota {DEFAULT_QUOTA_NAME!r} did not reconcile after creation")
         log_resource_status(DEFAULT_QUOTA_NAME, quota_desired, None)
-
-
-def reconcile_template_item_meta_property() -> None:
-    """Ensure the template defines the wallet-pass item field inherited by clones."""
-    endpoint = f"events/{TEMPLATE_SLUG}/item_meta_properties"
-    properties = pretix_list_all(endpoint)
-    matches = [prop for prop in properties if prop.get("name") == PASSBOOK_BACKFIELD_PROPERTY]
-    if len(matches) > 1:
-        raise ApiError(f"Pretix template has multiple item metadata properties named {PASSBOOK_BACKFIELD_PROPERTY!r}")
-
-    desired = {
-        "name": PASSBOOK_BACKFIELD_PROPERTY,
-        "default": PASSBOOK_BACKFIELD_DEFAULT,
-        "required": False,
-        "allowed_values": None,
-    }
-    if not matches:
-        created = pretix_req("POST", endpoint, desired)
-        if any(
-            field not in created or not same_configuration_value(field, created[field], value)
-            for field, value in desired.items()
-        ):
-            raise ApiError(f"Pretix template item metadata property {PASSBOOK_BACKFIELD_PROPERTY!r} did not reconcile")
-        log_resource_status(PASSBOOK_BACKFIELD_PROPERTY, desired, None)
-        return
-
-    prop = matches[0]
-    property_id = prop.get("id")
-    if not isinstance(property_id, int):
-        raise ApiError(f"Pretix template item metadata property {PASSBOOK_BACKFIELD_PROPERTY!r} has an invalid ID")
-    reconcile_pretix_mapping(f"{endpoint}/{property_id}", PASSBOOK_BACKFIELD_PROPERTY, desired, prop)
+    return item_id
 
 
 def reconcile_template_checkout_sso() -> None:
     """Require Forum SSO for every public checkout cloned from the template."""
-    reconcile_pretix_event_settings(TEMPLATE_SLUG, {CHECKOUT_SSO_SETTING: True})
+    reconcile_pretix_event_settings(TEMPLATE_SLUG, {PRETIX_CHECKOUT_SSO_SETTING: True})
 
 
 def reconcile_pretix_template(events: list[dict[str, Any]]) -> None:
@@ -856,7 +767,7 @@ def reconcile_pretix_template(events: list[dict[str, Any]]) -> None:
         plugins = event.get("plugins")
         if not isinstance(plugins, list) or any(not isinstance(plugin, str) for plugin in plugins):
             raise ApiError("Pretix template plugin list is missing or invalid")
-        desired_event["plugins"] = sorted({*plugins, DISCOURSE_AUTH_PLUGIN})
+        desired_event["plugins"] = sorted({*plugins, PRETIX_DISCOURSE_AUTH_PLUGIN})
         reconcile_pretix_mapping(f"events/{TEMPLATE_SLUG}", TEMPLATE_SLUG, desired_event, event)
     else:
         log_detail("🟡 Creating new master template (%s)...", TEMPLATE_SLUG)
@@ -867,13 +778,13 @@ def reconcile_pretix_template(events: list[dict[str, Any]]) -> None:
                 "name": {"en": "TEMPLATE: Standard Meetup"},
                 "slug": TEMPLATE_SLUG,
                 **desired_event,
-                "plugins": [DISCOURSE_AUTH_PLUGIN],
+                "plugins": [PRETIX_DISCOURSE_AUTH_PLUGIN],
                 "currency": "USD",
                 "date_from": "2026-12-31T18:00:00Z",
             },
         )
         if any(event.get(field) != value for field, value in desired_event.items()) or event.get("plugins") != [
-            DISCOURSE_AUTH_PLUGIN
+            PRETIX_DISCOURSE_AUTH_PLUGIN
         ]:
             raise ApiError(f"Pretix template {TEMPLATE_SLUG!r} did not reconcile after creation")
         log_resource_status(TEMPLATE_SLUG, desired_event, None)
@@ -887,14 +798,11 @@ def reconcile_pretix_template(events: list[dict[str, Any]]) -> None:
             "attendee_names_asked": True,
             "attendee_names_required": True,
             "attendee_emails_asked": False,
-            "name_scheme": "full",
             "order_email_asked_twice": False,
             "payment_term_last": None,
             "meta_noindex": True,
         },
-        ("name_scheme",),
     )
-    reconcile_template_item_meta_property()
     reconcile_template_checkout_sso()
     reconcile_template_ticket()
 

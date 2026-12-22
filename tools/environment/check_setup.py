@@ -20,8 +20,7 @@ from tools.common.ansible_events_lib import (
     EVENTS_FORUM_URL,
     ORGANISER_PERMISSIONS,
     ORGANIZER_SLUG,
-    PASSBOOK_BACKFIELD_DEFAULT,
-    PASSBOOK_BACKFIELD_PROPERTY,
+    PRETIX_CHECKOUT_SSO_SETTING,
     PRIVACY_POLICY_URL,
     STAFF_TEAM_NAME,
     TEMPLATE_SLUG,
@@ -32,7 +31,6 @@ from tools.common.ansible_events_lib import (
 )
 
 FORUM_USERNAME = "gundalow"
-CHECKOUT_SSO_SETTING = "pretix_discourse_auth_require_checkout_sso"
 
 
 @dataclass(frozen=True, slots=True)
@@ -366,11 +364,10 @@ class SetupChecker:
                 "attendee_names_asked": True,
                 "attendee_names_required": True,
                 "attendee_emails_asked": False,
-                "name_scheme": "full",
                 "order_email_asked_twice": False,
                 "payment_term_last": None,
                 "meta_noindex": True,
-                CHECKOUT_SSO_SETTING: True,
+                PRETIX_CHECKOUT_SSO_SETTING: True,
             }
             self._compare(
                 "Pretix template settings",
@@ -386,7 +383,6 @@ class SetupChecker:
         self._check_template_item_and_quota()
 
     def _check_template_item_and_quota(self) -> None:
-        self._check_template_passbook_property()
         items_target = f"GET events/{TEMPLATE_SLUG}/items"
         quotas_target = f"GET events/{TEMPLATE_SLUG}/quotas"
         try:
@@ -457,43 +453,6 @@ class SetupChecker:
             {"name": DEFAULT_QUOTA_NAME, "size": 100, "items": [item_id]},
             quota_matches[0],
             "Run the Pretix environment provisioner to reconcile the template quota.",
-        )
-
-    def _check_template_passbook_property(self) -> None:
-        target = f"GET events/{TEMPLATE_SLUG}/item_meta_properties"
-        try:
-            properties = pretix_list_all(f"events/{TEMPLATE_SLUG}/item_meta_properties")
-        except Exception as exc:
-            self.add(
-                "FAIL",
-                "Pretix template wallet-pass item property API access",
-                target,
-                self.sanitized_api_failure("Pretix", target, exc),
-                "Check token access to template item metadata properties.",
-            )
-            return
-        matches = [prop for prop in properties if prop.get("name") == PASSBOOK_BACKFIELD_PROPERTY]
-        if len(matches) != 1:
-            self.add(
-                "FAIL",
-                "Pretix template wallet-pass item property",
-                target,
-                f"Expected exactly one {PASSBOOK_BACKFIELD_PROPERTY!r} item metadata property; found {len(matches)}.",
-                "Run the Pretix environment provisioner to add or reconcile the template property. "
-                "Existing events need the property added separately; template changes affect future clones.",
-            )
-            return
-        self._compare(
-            "Pretix template wallet-pass item property",
-            target,
-            {
-                "name": PASSBOOK_BACKFIELD_PROPERTY,
-                "default": PASSBOOK_BACKFIELD_DEFAULT,
-                "required": False,
-                "allowed_values": None,
-            },
-            matches[0],
-            "Run the Pretix environment provisioner to reconcile the template property.",
         )
 
     def check_forum(self) -> None:

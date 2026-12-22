@@ -11,7 +11,7 @@ Use this procedure when installing or reconciling the shared Forum and Pretix se
 ## Procedure
 
 1. Update the checkout and install locked dependencies with `uv sync`.
-2. Confirm the target Pretix URL and Forum API credentials point to the intended environment. Production RSVP is [rsvp.ansible.com](https://rsvp.ansible.com); tooling defaults to localhost for development.
+2. Confirm the target Pretix URL and Forum API credentials point to the intended environment. Production RSVP is [rsvp.ansible.com](https://rsvp.ansible.com), and tooling defaults to that production host. Set `PRETIX_URL=http://localhost:8000` explicitly when using a local Pretix instance. The event provisioning plan prints its Pretix target before asking for confirmation.
 3. Run the read-only setup check from the repository root and resolve any `FAIL` results:
 
    ```console

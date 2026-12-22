@@ -6,7 +6,7 @@ import re
 import sys
 import time
 from collections.abc import Callable, Iterator, Mapping
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, overload
 from urllib.parse import urlencode, urljoin, urlparse
 
 # External request types are supplied by the `types-requests` development dependency.
@@ -45,17 +45,16 @@ def normalize_discourse_invite_url(value: Any) -> str | None:
 
 
 def run_cli(action: Callable[[], None]) -> None:
-    """Run a CLI action and translate API failures into one friendly error."""
+    """Run a CLI action and report a concise error for validation or API failures."""
     try:
         action()
     except ApiError as exc:
-        logger.error("❌ API request failed: %s", exc)
+        logger.error("❌ Command failed: %s", exc)
         raise SystemExit(1) from exc
 
 
 # --- Secrets (from environment) ---
-# Production: https://rsvp.ansible.com
-PRETIX_URL = os.environ.get("PRETIX_URL", "http://localhost:8000")
+PRETIX_URL = os.environ.get("PRETIX_URL", "https://rsvp.ansible.com")
 PRETIX_API_TOKEN = os.environ.get("PRETIX_API_TOKEN")
 DISCOURSE_API_KEY = os.environ.get("DISCOURSE_API_KEY")
 
@@ -66,6 +65,7 @@ HTTP_USER_AGENT = (
     "Ansible-pretix-discourse-auth/0.1.0 (+https://github.com/ansible-community/meetup-pretix-discourse-auth)"
 )
 ORGANIZER_SLUG = "ansible-meetups"
+ALL_ORGANISERS_GROUP = "meetup-all-organizers"
 CONTACT_EMAIL = "ansible-community-events@redhat.com"
 ANSIBLE_PRIMARY_COLOR = "#EE0000"
 CODE_OF_CONDUCT_URL = "https://docs.ansible.com/ansible/devel/community/code_of_conduct.html"
@@ -101,23 +101,25 @@ ORGANIZERS_GROUP_RE = re.compile(r"^meetup-organisers-([a-z]+)$")
 MONTH_SLUGS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
 EVENT_SLUG_RE = re.compile(rf"^([a-z]+)-({'|'.join(MONTH_SLUGS)})-[0-9]{{4}}$")
 API_REQUEST_TIMEOUT_SECONDS = 10
-DISCOURSE_429_MAX_RETRIES = 3
-API_CONNECTION_MAX_RETRIES = 3
+MAX_API_RETRIES = 3  # Retries after the initial request, shared by API clients.
+DISCOURSE_MAX_REDIRECTS = 3
+DISCOURSE_MAX_PAGES = 1_000
+PRETIX_MAX_PAGES = 1_000
 LUMA_API_BASE_URL = "https://public-api.luma.com"
 LUMA_CALENDAR_URL = "https://luma.com/ansible-community"
 LUMA_API_REQUEST_TIMEOUT_SECONDS = 20
-LUMA_MIN_REQUEST_INTERVAL_SECONDS = 0.35
+LUMA_MIN_REQUEST_INTERVAL_SECONDS = 0.35  # Below the documented 200 requests/minute calendar-key limit.
 LUMA_HTTP_USER_AGENT = "Ansible-Luma-Community-Tools/1.0"
 LUMA_PAGE_SIZE = 100
 LUMA_MAX_PAGES = 1_000
 
 # --- Pretix template ---
 TEMPLATE_SLUG = "ansible-meetup-template-v6"
+PRETIX_DISCOURSE_AUTH_PLUGIN = "pretix_discourse_auth"
+PRETIX_CHECKOUT_SSO_SETTING = "pretix_discourse_auth_require_checkout_sso"
 DEFAULT_ITEM_NAME = "RSVP"
 DEFAULT_ITEM_PRICE = "0.00"
 DEFAULT_QUOTA_NAME = "Capacity"
-PASSBOOK_BACKFIELD_PROPERTY = "pretix_passbook_backfield"
-PASSBOOK_BACKFIELD_DEFAULT = ""
 ORGANISER_PERMISSIONS: list[str] = [
     "event.orders:read",
     "event.orders:checkin",
@@ -128,7 +130,7 @@ RTBF_EMAIL_SUFFIX = "@anonymized.invalid"
 
 
 class LumaApiClient:
-    """Shared paced Luma client for read-only reports."""
+    """Shared paced Luma client for event sync and read-only reports."""
 
     def __init__(self, api_key: str | None) -> None:
         self.api_key = api_key
@@ -168,7 +170,7 @@ class LumaApiClient:
         if authenticated and not self.api_key:
             raise ApiError("LUMA_API_KEY is required for authenticated Luma requests")
         request_headers = {"x-luma-api-key": self.api_key} if authenticated and self.api_key else {}
-        for attempt in range(API_CONNECTION_MAX_RETRIES + 1):
+        for attempt in range(MAX_API_RETRIES + 1):
             self._pace()
             self.request_count += 1
             try:
@@ -182,14 +184,14 @@ class LumaApiClient:
                     allow_redirects=False,
                 )
             except requests.RequestException as exc:
-                if method_upper != "GET" or attempt == API_CONNECTION_MAX_RETRIES:
+                if method_upper != "GET" or attempt == MAX_API_RETRIES:
                     raise ApiError(f"Luma {method_upper} request failed ({type(exc).__name__})") from None
                 delay = min(2**attempt, 30)
                 logger.warning(
                     "Transient Luma connection failure; retrying in %.1f seconds (%d/%d)",
                     delay,
                     attempt + 1,
-                    API_CONNECTION_MAX_RETRIES,
+                    MAX_API_RETRIES,
                 )
                 time.sleep(delay)
                 continue
@@ -201,7 +203,7 @@ class LumaApiClient:
                 for key in ("X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset")
                 if key in response.headers
             }
-            if response.status_code == 429 and attempt < API_CONNECTION_MAX_RETRIES:
+            if response.status_code == 429 and method_upper == "GET" and attempt < MAX_API_RETRIES:
                 retry_after = response.headers.get("Retry-After")
                 try:
                     delay = max(60.0, float(retry_after)) if retry_after is not None else 60.0
@@ -211,17 +213,17 @@ class LumaApiClient:
                     "Luma rate limit reached; retrying in %.1f seconds (%d/%d)",
                     delay,
                     attempt + 1,
-                    API_CONNECTION_MAX_RETRIES,
+                    MAX_API_RETRIES,
                 )
                 time.sleep(delay)
                 continue
-            if response.status_code >= 500 and method_upper == "GET" and attempt < API_CONNECTION_MAX_RETRIES:
+            if response.status_code >= 500 and method_upper == "GET" and attempt < MAX_API_RETRIES:
                 delay = min(2**attempt, 30)
                 logger.warning(
                     "Luma server error; retrying in %.1f seconds (%d/%d)",
                     delay,
                     attempt + 1,
-                    API_CONNECTION_MAX_RETRIES,
+                    MAX_API_RETRIES,
                 )
                 time.sleep(delay)
                 continue
@@ -302,6 +304,7 @@ class ApiClient:
         timeout: int,
         *,
         append_trailing_slash: bool = True,
+        connection_retries: int = MAX_API_RETRIES,
     ) -> None:
         """Initialize a reusable API session.
 
@@ -310,10 +313,12 @@ class ApiClient:
             headers: Default headers; entries with `None` values are omitted.
             timeout: Request timeout in seconds.
             append_trailing_slash: Whether to ensure relative endpoint paths end in `/`.
+            connection_retries: Maximum retries for transient GET connection failures.
         """
         self.base_url = base_url.rstrip("/") + "/"
         self.timeout = timeout
         self.append_trailing_slash = append_trailing_slash
+        self.connection_retries = connection_retries
         self.session = requests.Session()
         self.session.headers.update({key: value for key, value in headers.items() if value is not None})
         self.session.headers["User-Agent"] = HTTP_USER_AGENT
@@ -341,11 +346,11 @@ class ApiClient:
                 url = f"{url}?{query}"
         kwargs.setdefault("timeout", self.timeout)
         kwargs.setdefault("allow_redirects", False)
-        for attempt in range(API_CONNECTION_MAX_RETRIES + 1):
+        for attempt in range(self.connection_retries + 1):
             try:
                 return self.session.request(method, url, **kwargs)
             except (requests.ConnectionError, requests.Timeout):
-                if method.upper() != "GET" or attempt == API_CONNECTION_MAX_RETRIES:
+                if method.upper() != "GET" or attempt == self.connection_retries:
                     raise
                 delay = float(2**attempt)
                 logger.warning(
@@ -354,7 +359,7 @@ class ApiClient:
                     url,
                     delay,
                     attempt + 1,
-                    API_CONNECTION_MAX_RETRIES,
+                    self.connection_retries,
                 )
                 time.sleep(delay)
         raise RuntimeError("API request retry loop exited without a response")
@@ -377,10 +382,40 @@ DISCOURSE_CLIENT = ApiClient(
     API_REQUEST_TIMEOUT_SECONDS,
     append_trailing_slash=False,
 )
+DISCOURSE_PUBLIC_CLIENT = ApiClient(
+    DISCOURSE_URL,
+    {"Accept": "application/json"},
+    API_REQUEST_TIMEOUT_SECONDS,
+    append_trailing_slash=False,
+)
+
+
+def discourse_opening_post_raw(response_text: str) -> str:
+    """Extract opening-post Markdown from a Discourse ``/raw/{topic_id}`` response."""
+    header_re = re.compile(r"(?m)^.*\|\s*#(?P<post_number>\d+)\s*$")
+    separator_re = re.compile(r"(?m)^-{10,}\s*$")
+    headers = list(header_re.finditer(response_text))
+    opening_header = next((header for header in headers if header.group("post_number") == "1"), None)
+    if not headers:
+        return response_text.strip("\r\n")
+    if opening_header is None:
+        raise ApiError("Forum raw topic response did not contain opening post #1")
+
+    body_start = opening_header.end()
+    while body_start < len(response_text) and response_text[body_start] in "\r\n":
+        body_start += 1
+    next_header = next((header for header in headers if header.start() > opening_header.start()), None)
+    body_end = next_header.start() if next_header else len(response_text)
+    body = response_text[body_start:body_end]
+    separator = separator_re.search(body)
+    if separator and not body[separator.end() :].strip():
+        body = body[: separator.start()]
+    return body.rstrip("\r\n")
 
 
 def get_city(name: str) -> CityInfo | None:
-    """Look up a registered city slug. Returns None for malformed or unknown names."""
+    """Look up a registered city slug case-insensitively."""
+    name = name.lower()
     if not CITY_SLUG_RE.fullmatch(name):
         return None
     from tools.common.cities import CITIES
@@ -400,12 +435,6 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-def discourse_user_exists(username: str) -> bool:
-    """Check whether a Discourse user exists by username."""
-    resp = discourse_req("GET", f"u/{username}.json")
-    return resp is not None and isinstance(resp, dict)
-
-
 def discourse_user_in_group(username: str, group_name: str) -> bool:
     """Check whether a Discourse user is a member of a specific group."""
     resp = discourse_req("GET", f"u/{username}.json")
@@ -416,8 +445,12 @@ def discourse_user_in_group(username: str, group_name: str) -> bool:
     return any(g.get("name") == group_name for g in groups)
 
 
-def discourse_categories() -> list[dict[str, Any]]:
-    """Fetch all visible Discourse categories, including nested subcategories."""
+def discourse_categories(*, root_id: int | None = None, include_response_body: bool = True) -> list[dict[str, Any]]:
+    """Fetch all visible categories with complete nested subcategory data.
+
+    Optionally filter the result to a root category and its descendants. Set
+    `include_response_body=False` when callers must suppress remote error details.
+    """
     categories_by_id: dict[int, dict[str, Any]] = {}
     child_ids_by_parent: dict[int, set[int]] = {}
     expected_child_ids: dict[int, set[int]] = {}
@@ -468,16 +501,20 @@ def discourse_categories() -> list[dict[str, Any]]:
         """Read a category listing until its terminal empty page."""
         page = 1
         page_ids_seen: set[int] = set()
-        while True:
+        for _ in range(DISCOURSE_MAX_PAGES):
             params: dict[str, str | int] = {"include_subcategories": "true"}
             if page > 1:
                 params["page"] = page
             if parent_category_id is not None:
                 params["parent_category_id"] = parent_category_id
-            response = discourse_req("GET", f"categories.json?{urlencode(params)}")
+            response = discourse_req(
+                "GET",
+                f"categories.json?{urlencode(params)}",
+                include_response_body=include_response_body,
+            )
             rows = category_rows(response)
             if not rows:
-                break
+                return
             for row in rows:
                 if not isinstance(row, dict):
                     raise ApiError("Discourse categories response contains an invalid category")
@@ -489,6 +526,7 @@ def discourse_categories() -> list[dict[str, Any]]:
                 page_ids_seen.add(category_id)
             add_categories(rows)
             page += 1
+        raise ApiError(f"Discourse category listing exceeded the safety limit of {DISCOURSE_MAX_PAGES} pages")
 
     fetch_pages()
     while parents_to_fetch:
@@ -501,30 +539,36 @@ def discourse_categories() -> list[dict[str, Any]]:
         if not expected_child_ids[parent_id].issubset(child_ids_by_parent.get(parent_id, set())):
             raise ApiError(f"Discourse category {parent_id} returned an incomplete subcategory list")
 
-    return list(categories_by_id.values())
+    categories = list(categories_by_id.values())
+    if root_id is not None:
+        by_id = {category.get("id"): category for category in categories if isinstance(category.get("id"), int)}
+        if root_id not in by_id:
+            raise ApiError(f"Discourse category {root_id} was not returned by categories.json")
+        children_by_parent: dict[int, set[int]] = {}
+        for category in categories:
+            category_id = category.get("id")
+            parent_id = category.get("parent_category_id")
+            if isinstance(category_id, int) and isinstance(parent_id, int):
+                children_by_parent.setdefault(parent_id, set()).add(category_id)
 
-
-def discourse_city_category_id(city_name: str) -> int:
-    """Resolve the registered city's Events subcategory, failing on missing or ambiguous state."""
-    categories = discourse_categories()
-    matches = [
-        category
-        for category in categories
-        if category.get("name", "").casefold() == city_name.casefold()
-        and category.get("parent_category_id") == DISCOURSE_PARENT_CATEGORY_ID
-    ]
-    if len(matches) != 1 or not isinstance(matches[0].get("id"), int):
-        raise ApiError(f"Expected exactly one Events subcategory for {city_name!r}; found {len(matches)}")
-    return matches[0]["id"]
+        included_ids = {root_id}
+        pending_ids = [root_id]
+        while pending_ids:
+            for category_id in children_by_parent.get(pending_ids.pop(), set()):
+                if category_id not in included_ids:
+                    included_ids.add(category_id)
+                    pending_ids.append(category_id)
+        categories = [category for category in categories if category.get("id") in included_ids]
+    return categories
 
 
 def pre_flight_checks(*, require_discourse: bool = True, require_pretix: bool = True) -> None:
-    """Validate required API environment variables are set.
+    """Validate configured API credentials and probe required Pretix read access.
 
     Args:
         require_discourse: When False, skip the DISCOURSE_API_KEY check
             (for scripts that only use Pretix).
-        require_pretix: When False, skip the Pretix token and URL checks
+        require_pretix: When False, skip Pretix token, URL, and API checks
             (for scripts that only use Discourse).
     """
     missing = []
@@ -540,6 +584,19 @@ def pre_flight_checks(*, require_discourse: bool = True, require_pretix: bool = 
     if missing:
         logger.error("❌ Missing required environment variables: %s", ", ".join(missing))
         sys.exit(1)
+    if require_pretix:
+        logger.info("preflight status=checking service=pretix permission=event_inventory_read target=%s", PRETIX_URL)
+        try:
+            response = pretix_req("GET", "events")
+        except ApiError as exc:
+            raise ApiError(
+                f"Pre-flight failed: Pretix event inventory read at {PRETIX_URL} was rejected. "
+                f"Check that PRETIX_API_TOKEN is valid for this Pretix instance and can list organizer events. "
+                f"Details: {exc}"
+            ) from exc
+        if not isinstance(response.get("results"), list):
+            raise ApiError(f"Pre-flight failed: Pretix event inventory at {PRETIX_URL} did not return a results list")
+        logger.info("preflight status=pass service=pretix permission=event_inventory_read target=%s", PRETIX_URL)
 
 
 def pretix_req(method: str, endpoint: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -548,7 +605,7 @@ def pretix_req(method: str, endpoint: str, payload: dict[str, Any] | None = None
     Returns parsed JSON on success. Raises ApiError on every failure.
     """
     try:
-        resp = PRETIX_CLIENT.request(method, endpoint, json=payload)
+        resp = _pretix_request(method, endpoint, json=payload)
     except requests.RequestException as exc:
         raise ApiError(f"Pretix {method} {endpoint} connection error: {exc}") from exc
     if resp.status_code not in (200, 201, 204):
@@ -566,32 +623,134 @@ def pretix_req(method: str, endpoint: str, payload: dict[str, Any] | None = None
     return data
 
 
+def _pretix_request(method: str, endpoint: str, **kwargs: Any) -> requests.Response:
+    """Retry safe Pretix GETs after rate limits and temporary server failures."""
+    method_upper = method.upper()
+    for attempt in range(MAX_API_RETRIES + 1):
+        response = PRETIX_CLIENT.request(method_upper, endpoint, **kwargs)
+        retryable = response.status_code == 429 or response.status_code >= 500
+        if method_upper != "GET" or not retryable or attempt == MAX_API_RETRIES:
+            return response
+        retry_after = response.headers.get("Retry-After")
+        try:
+            delay = min(60.0, max(0.0, float(retry_after))) if retry_after is not None else float(2**attempt)
+        except ValueError:
+            delay = float(2**attempt)
+        logger.warning(
+            "Pretix %s %s returned HTTP %d; retrying in %.1f seconds (%d/%d)",
+            method_upper,
+            endpoint,
+            response.status_code,
+            delay,
+            attempt + 1,
+            MAX_API_RETRIES,
+        )
+        time.sleep(delay)
+    raise RuntimeError("Pretix request retry loop exited without a response")
+
+
+def safe_discourse_url(value: str, *, base_url: str | None = None) -> str:
+    """Resolve a URL and require it to remain on the configured HTTPS Forum origin."""
+    configured = urlparse(DISCOURSE_URL)
+    reference_url = base_url or f"{DISCOURSE_URL.rstrip('/')}/"
+    if not urlparse(reference_url).scheme:
+        reference_url = urljoin(f"{DISCOURSE_URL.rstrip('/')}/", reference_url)
+    target = urlparse(urljoin(reference_url, value))
+    try:
+        configured_port = configured.port or (443 if configured.scheme == "https" else 80)
+        target_port = target.port or (443 if target.scheme == "https" else 80)
+    except ValueError as exc:
+        raise ApiError("Discourse redirect returned an invalid URL") from exc
+    if (
+        configured.scheme != "https"
+        or target.scheme != "https"
+        or target.hostname != configured.hostname
+        or target_port != configured_port
+        or target.username is not None
+        or target.password is not None
+    ):
+        raise ApiError("Discourse URL is outside the configured Forum origin")
+    return target.geturl()
+
+
+@overload
 def discourse_req(
     method: str,
     endpoint: str,
     payload: dict[str, Any] | None = None,
     *,
     run_as: str | None = None,
-) -> dict[str, Any]:
+    include_response_body: bool = True,
+    response_format: Literal["json"] = "json",
+) -> dict[str, Any]: ...
+
+
+@overload
+def discourse_req(
+    method: str,
+    endpoint: str,
+    payload: dict[str, Any] | None = None,
+    *,
+    run_as: str | None = None,
+    include_response_body: bool = True,
+    response_format: Literal["text"],
+) -> str: ...
+
+
+def discourse_req(
+    method: str,
+    endpoint: str,
+    payload: dict[str, Any] | None = None,
+    *,
+    run_as: str | None = None,
+    include_response_body: bool = True,
+    response_format: Literal["json", "text"] = "json",
+) -> dict[str, Any] | str:
     """Make an authenticated Discourse API request.
 
     Args:
         run_as: Override the API username for this request (e.g. to post
             on behalf of a specific user).
+        include_response_body: Include a truncated response body in HTTP errors.
+        response_format: Return parsed JSON or the response text.
+
+    GET requests follow up to `DISCOURSE_MAX_REDIRECTS` same-origin redirects.
+    Other methods do not follow redirects, so ambiguous writes are never repeated.
 
     Returns parsed JSON on success. Raises ApiError on every failure.
     """
     resp: requests.Response | None = None
-    for attempt in range(DISCOURSE_429_MAX_RETRIES + 1):
+    for attempt in range(MAX_API_RETRIES + 1):
         try:
             headers = {"Api-Username": run_as} if run_as else None
-            resp = DISCOURSE_CLIENT.request(method, endpoint, json=payload, headers=headers)
+            request_endpoint = endpoint
+            for redirect_count in range(DISCOURSE_MAX_REDIRECTS + 1):
+                resp = DISCOURSE_CLIENT.request(method, request_endpoint, json=payload, headers=headers)
+                if method.upper() != "GET" or resp.status_code not in {301, 302, 303, 307, 308}:
+                    break
+                location = resp.headers.get("Location")
+                if not location:
+                    break
+                if redirect_count == DISCOURSE_MAX_REDIRECTS:
+                    raise ApiError(f"Discourse GET {endpoint} exceeded the safe redirect limit")
+                request_endpoint = safe_discourse_url(location, base_url=request_endpoint)
         except requests.RequestException as exc:
-            raise ApiError(f"Discourse {method} {endpoint} connection error: {exc}") from exc
+            message = f"Discourse {method} {endpoint} connection error"
+            if include_response_body:
+                message += f": {exc}"
+                raise ApiError(message) from exc
+            raise ApiError(message) from None
+        if resp is None:
+            raise ApiError(f"Discourse {method} {endpoint} did not make a request")
         if resp.status_code != 429:
             break
-        if attempt == DISCOURSE_429_MAX_RETRIES:
-            raise ApiError(f"Discourse {method} {endpoint} failed after rate-limit retries: 429 {resp.text[:200]}")
+        if attempt == MAX_API_RETRIES:
+            message = f"Discourse {method} {endpoint} failed after rate-limit retries: 429"
+            if include_response_body:
+                message += f" {resp.text[:200]}"
+            else:
+                logger.error("Discourse request failed: method=%s endpoint=%s status=429", method, endpoint)
+            raise ApiError(message)
 
         retry_after = resp.headers.get("Retry-After")
         try:
@@ -617,18 +776,27 @@ def discourse_req(
             endpoint,
             delay,
             attempt + 1,
-            DISCOURSE_429_MAX_RETRIES,
+            MAX_API_RETRIES,
         )
         time.sleep(delay)
 
     if resp is None:
         raise ApiError(f"Discourse {method} {endpoint} did not make a request")
     if resp.status_code not in (200, 201, 204):
-        raise ApiError(f"Discourse {method} {endpoint} failed: {resp.status_code} {resp.text[:200]}")
+        message = f"Discourse {method} {endpoint} failed: {resp.status_code}"
+        if include_response_body:
+            message += f" {resp.text[:200]}"
+        else:
+            logger.error(
+                "Discourse request failed: method=%s endpoint=%s status=%d", method, endpoint, resp.status_code
+            )
+        raise ApiError(message)
     if not resp.text:
         if method.upper() in {"GET", "POST"}:
             raise ApiError(f"Discourse {method} {endpoint} returned an empty response body")
         return {}
+    if response_format == "text":
+        return resp.text
     try:
         data = resp.json()
     except ValueError as exc:
@@ -636,6 +804,76 @@ def discourse_req(
     if not isinstance(data, dict):
         raise ApiError(f"Discourse {method} {endpoint} returned non-object JSON")
     return data
+
+
+def discourse_topic_is_public(topic_id: int) -> bool:
+    """Check whether an unauthenticated visitor can read a Forum topic.
+
+    A normal Discourse API request uses the configured API key and therefore
+    cannot establish public visibility. This probe deliberately uses a
+    separate client without API credentials. A missing or restricted topic is
+    not public; other failures are errors so callers can fail closed.
+    """
+    if not isinstance(topic_id, int) or isinstance(topic_id, bool) or topic_id < 1:
+        raise ApiError("Forum topic public-read check requires a positive topic ID")
+
+    endpoint = f"/t/{topic_id}.json"
+    for attempt in range(MAX_API_RETRIES + 1):
+        request_endpoint = endpoint
+        response: requests.Response | None = None
+        try:
+            for redirect_count in range(DISCOURSE_MAX_REDIRECTS + 1):
+                response = DISCOURSE_PUBLIC_CLIENT.request("GET", request_endpoint)
+                if response.status_code not in {301, 302, 303, 307, 308}:
+                    break
+                location = response.headers.get("Location")
+                if not location:
+                    break
+                if redirect_count == DISCOURSE_MAX_REDIRECTS:
+                    raise ApiError(f"Anonymous Forum GET {endpoint} exceeded the safe redirect limit")
+                request_endpoint = safe_discourse_url(location, base_url=request_endpoint)
+                if urlparse(request_endpoint).path.rstrip("/") == "/login":
+                    return False
+        except requests.RequestException as exc:
+            raise ApiError(f"Anonymous Forum GET {endpoint} connection error") from exc
+
+        if response is None:
+            raise ApiError(f"Anonymous Forum GET {endpoint} did not make a request")
+        if response.status_code in {401, 403, 404}:
+            return False
+        if response.status_code == 429:
+            if attempt == MAX_API_RETRIES:
+                raise ApiError(f"Anonymous Forum GET {endpoint} failed after rate-limit retries: 429")
+            retry_after = response.headers.get("Retry-After")
+            try:
+                delay = float(retry_after) if retry_after is not None else float(2**attempt)
+            except ValueError:
+                delay = float(2**attempt)
+            logger.warning(
+                "Discourse public-read rate limit for %s; retrying in %.1f seconds (%d/%d)",
+                endpoint,
+                delay,
+                attempt + 1,
+                MAX_API_RETRIES,
+            )
+            time.sleep(max(0.0, delay))
+            continue
+        if response.status_code != 200:
+            raise ApiError(f"Anonymous Forum GET {endpoint} failed: HTTP {response.status_code}")
+        try:
+            topic = response.json()
+        except ValueError as exc:
+            raise ApiError(f"Anonymous Forum GET {endpoint} returned invalid JSON") from exc
+        returned_topic_id = topic.get("id") if isinstance(topic, dict) else None
+        if (
+            not isinstance(returned_topic_id, int)
+            or isinstance(returned_topic_id, bool)
+            or returned_topic_id != topic_id
+        ):
+            raise ApiError(f"Anonymous Forum GET {endpoint} returned an unexpected topic")
+        return True
+
+    raise ApiError(f"Anonymous Forum GET {endpoint} exhausted rate-limit retries")
 
 
 def pretix_list_all(endpoint: str) -> list[dict[str, Any]]:
@@ -652,8 +890,23 @@ def pretix_list_all(endpoint: str) -> list[dict[str, Any]]:
     expected_path_prefix = f"{configured_url.path.rstrip('/')}/api/v1/organizers/{ORGANIZER_SLUG}/"
 
     def checked_next_url(next_url: str) -> str:
-        """Validate a pagination URL stays within the configured API origin."""
+        """Validate pagination URLs and upgrade same-host HTTP links behind TLS proxies."""
         resolved = urlparse(urljoin(api_base, next_url))
+        try:
+            explicit_port = resolved.port
+        except ValueError as exc:
+            raise ApiError("Pretix pagination returned an invalid URL") from exc
+        if (
+            configured_url.scheme == "https"
+            and resolved.scheme == "http"
+            and resolved.hostname == configured_url.hostname
+            and explicit_port in (None, 80)
+            and resolved.username is None
+            and resolved.password is None
+        ):
+            # Pretix may build an absolute HTTP next URL when TLS terminates at a
+            # reverse proxy. Keep the API token on the configured HTTPS origin.
+            resolved = resolved._replace(scheme="https", netloc=configured_url.netloc)
         try:
             configured_port = configured_url.port or (443 if configured_url.scheme == "https" else 80)
             resolved_port = resolved.port or (443 if resolved.scheme == "https" else 80)
@@ -667,10 +920,14 @@ def pretix_list_all(endpoint: str) -> list[dict[str, Any]]:
             or resolved.password is not None
             or not resolved.path.startswith(expected_path_prefix)
         ):
-            raise ApiError("Pretix pagination URL is outside the configured organizer API")
+            raise ApiError(
+                "Pretix pagination URL is outside the configured organizer API "
+                f"(scheme={resolved.scheme!r}, host={resolved.hostname!r}, path={resolved.path!r})"
+            )
         return resolved.geturl()
 
     seen_next_urls: set[str] = set()
+    page_count = 1
     while True:
         batch = resp.get("results")
         if not isinstance(batch, list) or any(not isinstance(item, dict) for item in batch):
@@ -686,13 +943,13 @@ def pretix_list_all(endpoint: str) -> list[dict[str, Any]]:
                 raise ApiError("Pretix pagination returned a duplicate record; rerun the operation")
             seen_record_ids.add(identity)
         results.extend(batch)
-        page_count = resp.get("count")
-        if page_count is not None:
-            if not isinstance(page_count, int) or isinstance(page_count, bool) or page_count < 0:
+        reported_count = resp.get("count")
+        if reported_count is not None:
+            if not isinstance(reported_count, int) or isinstance(reported_count, bool) or reported_count < 0:
                 raise ApiError("Pretix list response contains an invalid count")
-            if expected_count is not None and page_count != expected_count:
+            if expected_count is not None and reported_count != expected_count:
                 raise ApiError("Pretix list count changed during pagination; rerun the operation")
-            expected_count = page_count
+            expected_count = reported_count
         next_url = resp.get("next")
         if next_url is None:
             break
@@ -701,14 +958,17 @@ def pretix_list_all(endpoint: str) -> list[dict[str, Any]]:
         page_url = checked_next_url(next_url)
         if page_url in seen_next_urls:
             raise ApiError("Pretix pagination returned a repeated next URL")
+        if page_count >= PRETIX_MAX_PAGES:
+            raise ApiError(f"Pretix pagination exceeded the safety limit of {PRETIX_MAX_PAGES} pages")
         seen_next_urls.add(page_url)
         try:
-            page_resp = PRETIX_CLIENT.request("GET", page_url)
+            page_resp = _pretix_request("GET", page_url)
             if page_resp.status_code != 200:
                 raise ApiError(f"Pretix pagination failed: {page_resp.status_code}")
             resp = page_resp.json()
             if not isinstance(resp, dict):
                 raise ApiError("Pretix pagination returned non-object JSON")
+            page_count += 1
         except (requests.RequestException, ValueError) as exc:
             raise ApiError("Pretix pagination request failed") from exc
     if expected_count is not None and len(results) != expected_count:

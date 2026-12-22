@@ -6,16 +6,16 @@
 
 The Ansible Community events tooling supports community-owned Meetups using two external systems. Meetup Pro migration utilities are temporary and documented separately under [Meetup Pro migration guides](../community-team/meetup-pro/member-migration.md).
 
-- **Pretix** (self-hosted, open-source): Event ticketing, RSVP, QR code generation, check-in, and attendee management. Public attendee accounts are linked through Forum SSO and do not use Pretix passwords.
+- **Pretix** (self-hosted, open-source): Event ticketing, RSVP, QR code generation, check-in, and attendee management. Pretix stores no passwords and has no native user registration.
 - **Discourse** (`forum.ansible.com`): Identity provider (SSO), community discussion, event agenda hosting, group permissions, and moderation. Discourse is the single source of truth for user identity.
 
 The platform provides:
 
-1. **Forum-authenticated RSVP** for free community meetups via DiscourseConnect into Pretix.
+1. **Zero-friction RSVP** for free community meetups via Discourse SSO into Pretix.
 2. **Regional isolation** so local organizers can only see their own city's attendee data.
 3. **Template-driven consistency** so every meetup worldwide has identical checkout settings, branding, and QR code delivery.
 4. **Community-first event pages** where the Forum topic is the canonical event information page and Pretix handles RSVP and attendee management.
-5. **Automated social media promotion** with ready-to-paste copy for 6 platforms.
+5. **Direct event links** from Luma to Pretix RSVP and the Forum discussion.
 
 The system is operated by the Ansible Community Team via CLI scripts. Local organizers interact only through the Discourse forum (to manage event content) and the Pretix dashboard (to view attendees and check in at the door).
 
@@ -53,11 +53,13 @@ The Forum/Pretix tools read these environment variables in `tools/common/ansible
 
 | Variable | Required | Default | Used for |
 |---|---|---|---|
-| `PRETIX_URL` | No | `http://localhost:8000` | Pretix base URL. Non-local URLs must use HTTPS. Production: `https://rsvp.ansible.com`. |
+| `PRETIX_URL` | No | `https://rsvp.ansible.com` | Pretix base URL. Non-local URLs must use HTTPS. Set `http://localhost:8000` explicitly for local development. |
 | `PRETIX_API_TOKEN` | Yes | None | Pretix API authentication. |
 | `DISCOURSE_API_KEY` | For Forum operations | None | Discourse API authentication. |
 
 `DISCOURSE_URL=https://forum.ansible.com`, `DISCOURSE_API_USER=system`, the API timeout, and the User-Agent are constants in the shared library, not environment variables.
+
+Scripts that call `pre_flight_checks(require_pretix=True)` verify the Pretix token against a read-only `GET events/` request before starting their workflow. This confirms that the token is accepted and can read the organizer event inventory; it cannot prove create or update permissions without a mutation. Scripts that do not use Pretix pass `require_pretix=False` and skip this check.
 
 The Meetup Pro export tools use a separate set of credentials, required only by `tools/meetup_pro/meetup_list_groups` and `tools/meetup_pro/meetup_list_organisers`:
 
@@ -114,7 +116,7 @@ event cities. Keep each registry section sorted by region, country, and city.
 
 ### 3.3 Master Template
 
-A hidden Pretix event (`ansible-meetup-template-v6`) that is never published. All new meetup events are cloned from it via the Pretix API's `clone_from` query parameter.
+A hidden Pretix event (`ansible-meetup-template-v6`) that is never published. All new meetup events are cloned from it via the Pretix API's `clone_from` parameter.
 
 **Template Settings (enforced on every run of day0):**
 
@@ -125,10 +127,10 @@ A hidden Pretix event (`ansible-meetup-template-v6`) that is never published. Al
 | `attendee_names_asked` | `True` | Collect real name at checkout |
 | `attendee_names_required` | `True` | Name is mandatory |
 | `attendee_emails_asked` | `False` | Email comes from SSO |
-| `name_scheme` | `"full"` | Single name field (not given/family) |
 | `order_email_asked_twice` | `False` | No email confirmation step |
 | `payment_term_last` | `null` | No payment deadline (free) |
-| `pretix_discourse_auth_require_checkout_sso` | `True` | Require Ansible Forum sign-in for every public checkout |
+| `pretix_discourse_auth_require_checkout_sso` | `True` | Require Forum sign-in before attendee orders |
+
 
 **Template Event Properties:**
 
@@ -140,7 +142,7 @@ A hidden Pretix event (`ansible-meetup-template-v6`) that is never published. Al
 | Public listing | `False` |
 | Timezone | `UTC` |
 | Currency | `USD` |
-| Plugins | Includes `pretix_discourse_auth`; provisioning preserves other enabled plugins |
+| Plugins | `pretix_discourse_auth` is enabled; provisioning preserves other enabled plugins |
 | Default Item | `RSVP` — price `0.00`, `active: True`, `admission: True` |
 | Default Quota | `Capacity` — size `100`, linked to RSVP item |
 
@@ -201,9 +203,6 @@ Pass `--pretix`, `--forum`, or both to select the reconciliation phases. At leas
    - If no property named `forum_topic_url` in results:
      - `POST /api/v1/organizers/ansible-meetups/event_meta_properties/`
      - Payload: `{"name": "forum_topic_url", "default": "https://forum.ansible.com/c/events/8", "choices": []}`
-
-The Pretix phase also provisions the control-panel accounts named by `BOOTSTRAP_ADMIN_USERNAMES` in the auth plugin. It calls `POST /api/v1/organizers/ansible-meetups/discourse/bootstrap-users/`, an endpoint supplied by the plugin because Pretix's standard API has no user-creation endpoint. The provisioner authenticates with Pretix's team-level API token (`Authorization: Token`). The complete `--pretix` phase needs organizer permissions `organizer.settings.general:write`, `organizer.events:create`, and `organizer.teams:write`, plus event permissions `event.settings.general:write` and `event.items:write` for all events, including the template. A token belonging to `Ansible Meetup Staff` or a token scoped only to the bootstrap endpoint may not have enough permission for the full reconciliation. The endpoint itself accepts the staff-team token or team tokens with `organizer.teams:write` or template `event.settings.general:write`. The response includes each Forum username, Pretix user ID, and current `is_staff` state. Pretix's standard `/api/v1/me` endpoint only reports this flag for the authenticated user. The plugin endpoint reads it for the configured bootstrap accounts; the provisioner reports the result and warns if site-admin access still needs to be enabled manually. See the [local Pretix development guide](../community-team/contributing/pretix-discourse-auth.md#create-the-local-pretix-provisioning-token) for the local token setup procedure.
-
 **Phase 3: Pretix Template**
 
 5. Create or reconcile template event:
@@ -211,14 +210,12 @@ The Pretix phase also provisions the control-panel accounts named by `BOOTSTRAP_
    - If absent:
      - `POST /api/v1/organizers/ansible-meetups/events/`
      - Payload sets the name, slug, `live=false`, `is_public=false`, `timezone="UTC"`, currency, and start date.
-   - On every run, reconcile `live=false`, `is_public=false`, `timezone="UTC"`, and ensure `pretix_discourse_auth` is enabled while preserving other plugins.
+   - On every run, reconcile `live=false`, `is_public=false`, and `timezone="UTC"`.
    - Do not send or verify `is_template`: Pretix's public event API does not expose that field. The private event is used as the clone source by its stable slug through `clone_from`.
-   - Reconcile `pretix_passbook_backfield` through `events/{template}/item_meta_properties/`. This is separate from the organizer-level `forum_topic_url` event metadata property.
 
 6. Enforce template settings:
    - `PATCH /api/v1/organizers/ansible-meetups/events/ansible-meetup-template-v6/settings/`
-   - Payload: See "Master Template Settings" in Section 3.3, including `pretix_discourse_auth_require_checkout_sso=true`.
-   - This event-level setting applies to every product on the event, including tickets added later. Template cloning carries the setting to new events; existing events are not altered.
+   - Payload: See "Master Template Settings" in Section 3.3.
 
 7. Ensure template has a default item + quota:
    - `GET /api/v1/organizers/ansible-meetups/events/ansible-meetup-template-v6/items/`
@@ -244,132 +241,138 @@ The Pretix phase also provisions the control-panel accounts named by `BOOTSTRAP_
 
 #### Read-only Setup Diagnostics (`tools.environment.check_setup`)
 
-Run `uv run python -m tools.environment.check_setup` to inspect local credentials, Pretix and Forum API access, managed resources, and template configuration. It checks `gundalow`'s Forum identity and whether a usable primary email is set, without displaying the email. It does not check organiser-group membership: Forum admins manage those memberships city by city, and event creation with `--forum` checks the named organiser against the selected city's group.
+Run `uv run python -m tools.environment.check_setup` to inspect local credentials, Pretix and Forum API access, managed resources, and template configuration. It checks `gundalow`'s Forum identity and whether a usable primary email is set, without displaying the email. It does not check organizer-group membership; Forum admins manage that externally, and the provisioning command checks the named organizer's membership in both `meetup-all-organizers` and the city's `meetup-organisers-{city}` group.
 
 The Pretix `GET teams` endpoint is permission-gated by `organizer.teams:write`, so a successful request verifies that permission for the configured API token. The Admin API identity endpoint may omit email, so the checker reads `u/gundalow/emails.json` as `gundalow` and reports only whether a usable primary email is set. Pretix requires email in the signed DiscourseConnect identity payload at login. Required write permissions that cannot be established without mutation are listed by name as `MANUAL`: `organizer.settings.general:write`, `organizer.events:create`, `event.settings.general:write`, and `event.items:write`. Forum write access is also `MANUAL`; the checker never probes write endpoints.
 
 Pretix teams do not require Pretix-managed 2FA. Privileged SSO logins require Forum 2FA through the signed DiscourseConnect assertion, independently of Pretix team settings.
 
-### 4.2 Event Creation (`tools.events.create_event`)
+### 4.2 Forum-first event workflow (`tools.events.create_event`)
 
-**Purpose:** Provision a Pretix event and social media copy. Forum topic creation and cross-linking are opt-in with `--forum`. City input must be a registered lowercase ASCII slug.
+**Purpose:** Keep the human-authored Forum post as the source of truth. The CLI prints a Markdown draft for the organizer to review and post manually in the Forum category they choose. Community Team members own API credentials and approve Pretix/Luma provisioning.
 
-Run it from the repository root. The default command creates a Pretix event without a Forum post:
+#### Stage 1: Organizer prepares the Forum Markdown
 
-```console
-uv run python -m tools.events.create_event --city london --date 2026-10-31T18:00:00 --capacity 100
-```
-
-Add `--forum --organiser FORUM_USERNAME` to create a Forum topic and link it to Pretix.
-
-**CLI Arguments:**
-
-| Argument | Required | Type | Validation | Example |
-|---|---|---|---|---|
-| `--city` | Yes | string | `^[a-z]+$`; must resolve in `CITIES` | `london` |
-| `--date` | Yes | string | Event local time, ISO-8601 parsed by `datetime.fromisoformat` | `2026-10-31T18:00:00` |
-| `--capacity` | Yes | int | `argparse type=int` enforcement | `100` |
-| `--organiser` | With `--forum` | string | Discourse username; must be a member of the registered city's organiser group | `gundalow` |
-| `--forum` | No | flag | Create and link a Forum topic; without it, no Forum API requests or posts are made | `--forum` |
-
-**Derived Values:**
-
-| Value | Derivation |
-|---|---|
-| `event_timezone` | Registered `get_city(city).timezone`; unknown city is rejected before API calls |
-| `end_dt` | `dt + 3 hours` |
-| `start_str` | `dt.strftime("%Y-%m-%dT%H:%M:%S")` (no Z suffix — local time) |
-| `end_str` | `end_dt.strftime("%Y-%m-%dT%H:%M:%S")` (no Z suffix — local time) |
-| `event_name` | `f"Ansible Meetup {city_info.city}"` |
-| `target_slug` | `f"{city_info.slug}-{month_slug}-{year}"` (e.g., `manchester-oct-2026`) |
-
-**Phase 0: Validation and Pre-flight**
-
-- Reject city names outside `^[a-z]+$` and names absent from `CITIES` before API calls.
-- Parse local date and validate positive capacity before API calls. With `--forum`, also require and validate the organiser username, exact organiser-group membership, and Forum API availability.
-- `check_event_exists` checks the paginated event inventory visible to the configured API token.
-- Require HTTPS for `PRETIX_URL` except localhost and loopback development endpoints.
-
-- Check if `target_slug` already exists in Pretix via `check_event_exists(target_slug)`.
-- If it exists, **abort** (exit 1) with a clear error. API failures are not interpreted as absence.
-
-**Optional Phase 1: Create Discourse Topic (`--forum`)**
-
-- `POST /posts.json`
-- Headers: `Api-Username: {organiser}` (impersonation)
-- Resolve the exact city subcategory under parent category `8` by name. Abort if missing or ambiguous.
-- Payload: `{"title": "Ansible Meetup: {City} - {Month Year}", "raw": {initial_markdown}, "category": {city_category_id}}`
-- **MUST abort** (exit 1) if this fails. When `--forum` is selected, no Pretix event is created without its Forum topic.
-- Extract `post_id`, `topic_slug`, and `topic_id` from response.
-- Construct `forum_url = f"{DISCOURSE_URL}/t/{topic_slug}/{topic_id}"`
-
-**Phase 2: Create Pretix Event**
-
-- `POST /api/v1/organizers/ansible-meetups/events/?clone_from=ansible-meetup-template-v6`
-- The `clone_from` source is a query parameter. The JSON payload includes the name, slug, dates, timezone, and `meta_data`. With `--forum`, `meta_data` contains `forum_topic_url`; otherwise it is empty so no Forum backlink is inherited.
-- **MUST abort** (exit 1) if this fails.
-- If event creation fails after topic creation, attempt to delete the topic. If the result has no ID or cleanup fails, report that the operator must inspect and remove any orphan before retrying.
-- Extract `final_slug` from response (may differ from `target_slug` if Pretix appends a suffix).
-- Construct `pretix_public_url = f"{PRETIX_URL}/{ORGANIZER_SLUG}/{final_slug}/"`
-
-**Optional Phase 3: Update Discourse Post (`--forum`)**
-
-- Replace placeholder URL in event block: `url="https://link-pending.local"` → `url="{forum_url}"`
-- Replace RSVP placeholder: `*[RSVP link pending...]*` → `**[Click here to RSVP via Pretix]({pretix_public_url})**`
-- Replace the share placeholder with the forum topic URL and set the JSON-LD event URL to the forum topic and its Offer URL to the Pretix event.
-- `PUT /posts/{post_id}.json`
-- Payload: `{"post": {"raw": final_markdown}}`
-- Headers: `Api-Username: {organiser}` (impersonation)
-- `ApiError` aborts the workflow; request failures do not become false success values.
-
-**Phase 4: Adjust Quota**
-
-- `GET /api/v1/organizers/ansible-meetups/events/{slug}/quotas/`
-- If quota exists (inherited from template): `PATCH .../quotas/{id}/` → `{"size": capacity}`
-- If no quota:
-  - `GET .../items/` to find existing items
-  - If no items: create one (`POST .../items/` → `{"name": {"en": "RSVP"}, "default_price": "0.00", "active": true, "admission": true}`)
-  - `POST .../quotas/` → `{"name": "Capacity", "size": capacity, "items": [item_id]}`
-
-**Optional Phase 5: Set Wallet Pass Back Field (`--forum`)**
-
-- Update ticket item metadata with a link to the Forum topic. This is skipped when `--forum` is absent.
-
-**Phase 6: Publish**
-
-- `PATCH /api/v1/organizers/ansible-meetups/events/{slug}/` → `{"live": true}`
-
-**Phase 7: Assign Team**
-
-- Fetch all teams using `pretix_list_all("teams")` (paginated).
-- Find team named `Ansible Meetup Organisers - {City}`.
-- The provisioner derives each city's complete `limit_events` list from the paginated Pretix event inventory using the exact canonical event-slug pattern. It replaces the current list, removing stale or cross-city event grants.
-- Event creation adds its new slug to the matching team's list; the provisioner later recomputes that list from event slugs.
-- `PATCH /api/v1/organizers/ansible-meetups/teams/{id}/` → `{"limit_events": [...], "all_event_permissions": false, "limit_event_permissions": ["event.orders:read", "event.orders:checkin"]}`
-
-**Phase 8: Social Media Copy**
-
-- Print to stdout (not file, not API).
-- See Section 8 for full specification.
-
-**Read-only Luma data in the combined report:** `tools.reports.inspect_luma_api` is the read-only data collector used by `tools.reports.generate_all`. The combined `community-audit.html` includes a Luma Progress snapshot, contact record growth and cumulative totals, calendar events, and aggregate guest data for managed events. No separate Luma HTML report is generated. Configure `LUMA_API_KEY` to include the Luma sections; when the key is missing, the calendar scope does not match, or Luma data cannot be read, the report marks those sections unavailable and still generates the Forum/Meetup audit.
-
-The Luma report collector verifies the key's scope against the Ansible Community calendar before reading its inventory. It paginates events, contacts, and guest records; guest data is fetched only for events with confirmed `access=manage`. It includes guest-record counts and aggregate counts for standard UTM fields (`utm_source`, `utm_medium`, `utm_campaign`, `utm_term`, and `utm_content`). Guest names, emails, registration answers, contact values, and click IDs are never included. Contact creation counts describe only contacts currently returned by the API, may include imports and event registrants, and are not follower totals or net growth. The cumulative contact series represents the current-list cohort from its earliest available month; historical growth requires periodic snapshots.
-
-The `inspect_luma_api` command remains available for read-only JSON investigation of API response shapes. It prints the public OpenAPI operation catalog, supports aggregate contact inspection and guest attribution checks for selected managed event IDs, uses cursor pagination with repeated-cursor detection and a page safety limit, and follows the shared request pacing and retry rules.
+`--draft` prompts for event details and prints raw Markdown to stdout. It never calls the Forum API. The organizer reviews and manually creates or edits the Forum post in the chosen category. During provisioning, the named organizer must belong to both `meetup-all-organizers` and the city's `meetup-organisers-{city}` group.
 
 ```console
-uv run python -m tools.reports.generate_all
-uv run python -m tools.reports.inspect_luma_api --include-contacts
-uv run python -m tools.reports.inspect_luma_api --search-contact-value meetup
-uv run python -m tools.reports.inspect_luma_api --include-report-aggregates
-uv run python -m tools.reports.inspect_luma_api --catalog-only
+uv run python -m tools.events.create_event --draft
+uv run python -m tools.events.create_event --draft --organiser alice --city london --date 2027-03-12T18:00 --capacity 80
 ```
 
-After finding a managed event ID under `calendar_events.event_references`, run `uv run python -m tools.reports.inspect_luma_api --guest-event-id REAL_EVENT_ID` to inspect its aggregate attribution fields.
+The interactive prompts are organizer username, registered city slug, event name, local start, local end, IANA timezone, capacity, venue, agenda, and CFP instructions. City input is lowercased before registry validation and storage, so `London` and `london` both resolve to `london`. Flags can supply organizer, city, start (`--date`), capacity, and venue. The script prints the complete Markdown and exits without making API requests.
 
+Example prompt sequence (the script then prints the complete Markdown, including the Event block and hidden metadata):
 
-### 4.3 SSO Authentication
+```text
+Organizer's Forum username: alice
+City slug (choose a registered city): london
+Event name [Ansible Meetup London]: Ansible Meetup London
+Local start date/time (YYYY-MM-DDTHH:MM): 2027-03-12T18:00
+Local end date/time (YYYY-MM-DDTHH:MM) [2027-03-12T21:00]: 2027-03-12T21:00
+IANA timezone [Europe/London]: Europe/London
+Capacity: 80
+Venue (or 'To be announced') [To be announced]: Community Hall
+Agenda (optional; can be edited in the Forum post): Welcome, two talks, and community networking.
+CFP instructions (optional; can be edited in the Forum post): Reply with a title, short abstract, and one-line speaker bio.
+
+Raw Forum Markdown (not posted):
+...
+```
+
+**Validation:** The city slug must resolve to the canonical city registry; username syntax is checked. Capacity must be a positive integer. Start/end must be local ISO date-times without offsets, the end must follow the start, the IANA timezone must exist, and ambiguous or nonexistent DST wall times are rejected. Draft generation does not require API credentials or write to the Forum.
+
+The hidden editable HTML comment `meetup-event-meta:v1` stores the lowercase city slug, capacity, organizer, Pretix URL, and Luma URL. Discourse renders it as a comment while organizers can edit it. The Event block carries the event name/date/time; the topic title and first level-two heading must match its name.
+
+#### Stage 2: Human review of the Forum post
+
+The organizer and Community Team review the manually created or edited post. Check that the title matches the Event block and that its displayed date/time/timezone are right; the agenda may still be in progress during draft provisioning; the `### Call for proposals` or `## Share your story` section explains how to submit a proposal; venue/access details are clear; and the city, capacity, and organizer metadata are correct. Agenda and CFP quality remains a human judgment; the script rejects empty and obvious CFP placeholders but does not validate the agenda. Complete and review the agenda before announcing the event. The draft can be in any Forum category. Forum-first provisioning reports its category ID and Events-tree membership; it does not probe anonymous public readability. Events-tree membership controls Luma release state. Keep the post outside Events until its Pretix RSVP link is present and tested. Moving it into a public Events category can notify thousands of users and is a human release gate.
+
+#### Stage 3: Community Team provisions Pretix and staged Luma
+
+First run a read-only plan:
+
+```console
+uv run python -m tools.events.create_event --forum-topic https://forum.ansible.com/t/london-meetup/12345
+```
+
+After reviewing the plan and the Forum post, run:
+
+```console
+uv run python -m tools.events.create_event --forum-topic https://forum.ansible.com/t/london-meetup/12345 --apply
+```
+
+`--apply` still requires an interactive `y` confirmation. The command requires Forum, Pretix, and Luma credentials. Before reading the Forum source, it verifies the Pretix template exists, has the `pretix_discourse_auth` plugin, and requires Forum SSO checkout. It then validates the HTTPS Forum topic URL, exactly one Event block, required name/start/end/timezone attributes, timezone/DST rules, matching topic title and first H2, non-placeholder CFP, registered city, positive capacity, organizer membership in both `meetup-all-organizers` and the city's `meetup-organisers-{city}` group, opening-post authorship, city team, and Luma calendar scope before writing. The agenda is not validated while the Forum post is in draft. The draft may be in any category; the plan reports its category ID and Events-tree membership. The provisioning flow uses Events-tree membership to set Luma visibility and does not probe anonymous public readability; a public Sandbox topic remains a draft/test topic. Luma stays hidden until the topic is in Events or one of its subcategories. Independent Forum checks appear together under Passed, Failed, and Skipped headings; failed checks show the actual (`Got`) and required (`Expected`) values on separate lines.
+
+Pretix is matched by the Forum URL stored in event metadata so retries can recover after a partial run. The command clones the configured template using Pretix's `clone_from` query parameter, sets the local schedule and capacity, publishes the registration page, and grants the city team the configured order/check-in permissions. The template enables `pretix_discourse_auth` and sets `pretix_discourse_auth_require_checkout_sso=true`; new public shop and widget orders require Forum sign-in before checkout. It suppresses invoice-address collection and requires attendee name fields, while leaving Pretix's current name-field format unchanged. A Forum-first `--apply` rerun reconciles those checkout settings on the matching existing event in place, along with its name, schedule, timezone, and plugin list. The command then creates or reconciles the matching Luma event with `registration_open: false`. In this Forum-first flow, Luma `visibility` is `private` while the topic is outside the Events category tree, even if that category is publicly readable; it becomes `public` when the topic is in Events or a descendant. This lets the direct Luma link be reviewed from a public Sandbox topic without listing the event publicly. Luma remains an information/discovery page; RSVP stays in Pretix. The top and bottom of each Luma description link directly to Pretix for RSVP and the Forum post for updates and discussion. Forum Markdown heading lines in the Luma description are converted to bold text so headings remain visible in Luma's renderer. The command writes both URLs to hidden Forum metadata and adds the visible Pretix RSVP and Luma links to the Forum post. It does not generate social-share copy or composer links.
+
+If a write fails, stop and inspect the printed error and service state before retrying. Pretix can be recovered through its Forum backlink, and Luma can be recovered through its Forum URL in the description. Never create a second event manually before checking those links.
+
+#### Stage 4: Community Team releases the Forum post and Luma listing
+
+A Community Team member verifies the Pretix registration page, capacity, Forum-to-Pretix RSVP link, and private Luma event. Test the direct Luma URL signed out. Luma `visibility: private` keeps the event unlisted from calendars while allowing access by direct link. `registration_open` remains `false`, so Luma does not accept registrations. Keep the topic outside Events during these checks; moving it under Events may notify thousands of users. A public Sandbox topic remains in the draft/test phase.
+
+Only after the Pretix RSVP link and Luma link are verified in the Forum draft, a Community Team member moves the Forum post under the appropriate Events category. Then rerun the selected sync to make the Luma event public while keeping Luma RSVP closed:
+
+```console
+uv run python -m tools.events.sync_luma --apply --select 12345
+```
+
+The sync shows its plan and asks for confirmation. It checks public readability by requesting the topic JSON without Forum API credentials; it does not use category IDs as a proxy for public access. The general sync does not create a Luma event for an unreadable Forum topic, but it will make an already-linked Luma event private if the Forum topic becomes unreadable. The Forum-first provisioning flow uses Events-tree membership as its release signal and can provision a topic outside Events with a private Luma event, even when a test category is publicly readable. After the Forum topic moves under Events and is publicly readable, the selected sync updates Luma to `visibility: public`. The script always sends `registration_open: false`, including on updates, and does not change Pretix as part of this release step. Public-read state is checked again immediately before each apply; if it changed since plan review, the action aborts and the operator must rebuild and review the plan. If the Forum becomes public but the Luma update fails, retry the selected topic after inspecting the plan.
+
+#### CLI options
+
+| Argument | Use | Validation |
+|---|---|---|
+| `--draft` | Prompt for event details and print raw Forum Markdown | Interactive terminal; never writes to Forum |
+| `--organiser USERNAME` | Supply organizer account | Syntax check; API group check before creation |
+| `--city SLUG` | Supply city prompt answer | Must be present in `CITIES` |
+| `--date LOCAL_DATETIME` | Supply start prompt answer | Local `YYYY-MM-DDTHH:MM[:SS]`, no offset |
+| `--capacity INTEGER` | Supply capacity answer | Positive integer |
+| `--venue TEXT` | Supply venue answer | Free text |
+| `--forum-topic URL` | Validate and plan from a Forum source | HTTPS `forum.ansible.com` topic URL in any category; reports the category and uses Events-tree membership for the release phase; mutually exclusive with draft-only details |
+| `--apply` | Provision Pretix and Luma from the Forum post | Requires `--forum-topic`, TTY, and explicit confirmation |
+
+The tool never creates Forum topics. Use `--draft` to print Markdown, post it manually, then review and use `--forum-topic`.
+
+### 4.3 Forum Events to Luma Sync (`tools.events.sync_luma`)
+
+**Purpose:** Review and synchronize eligible topics from the Events category and its subcategories to the Ansible Community Luma calendar. This is a separate tool from Pretix event creation and applies to event topics of every type, not only Meetup topics.
+
+**Current operating mode:** Manual testing only. No scheduled or background runner is configured. Running without `--apply` is a read-only plan. Applying changes always displays the plan and requires a terminal confirmation; `--select` can limit changes to selected Forum topic IDs.
+
+Run from the repository root after configuring `DISCOURSE_API_KEY` and `LUMA_API_KEY`:
+
+```console
+uv run python -m tools.events.sync_luma
+uv run python -m tools.events.sync_luma --preflight-only
+uv run python -m tools.events.sync_luma --apply --select 46470 46320
+uv run python -m tools.events.sync_luma --select 45418 --verbose
+```
+
+**Pre-flight:** Before building a plan, verify that the Forum credentials can read Events category 8 and its descendants, that the API user can edit an opening post, that the Luma key is valid and scoped to the `ansible-community` calendar, and that the calendar event inventory is readable. The Luma API does not expose a non-mutating create/update permission probe; the key's calendar scope is the basis for those write permissions. `--preflight-only` performs these checks and exits without building a plan or writing data.
+
+**Plan and apply behavior:**
+
+- The plan lists every Forum topic found in category 8 and nested subcategories, with an inferred type (`meetup`, `conference`, `meeting`, `virtual event`, `recurring`, or `other`) and a proposed action.
+- The exact title `Announcing Our Official Code Freeze Schedule & Process` is excluded.
+- The default event-date window is events starting in the previous 30 days and all future events. Older events show `skip: outside date window`, except a linked Luma event with a changed Forum start, end, timezone, or public-read status; schedule and visibility changes always sync so Luma cannot retain stale details or public access.
+- `--select TOPIC_ID ...` accepts space-separated or comma-separated topic IDs. Pre-flight fetches the category tree and selected topic details, confirms every selected topic belongs to category 8 or a descendant, and checks that its opening post is editable. The plan uses those selected topic details without crawling the full category topic list. Explicitly selected topics bypass the normal date window without an age warning or prompt. Missing date/time/timezone metadata and recurring-event skips still apply.
+- Applying requires `--apply`; after the full plan is displayed, the CLI asks for confirmation. No non-interactive or scheduled apply mode is provided during testing.
+- Plans use a separate heading for each event and list the current and proposed values for every field an update would change. Description comparison ignores Markdown presentation changes (headings, emphasis, whitespace, horizontal rules, and relative-link markup) while retaining absolute link destinations; a meaningful description change prints a readable Luma-to-Forum diff.
+- Topics without a usable event start date/time and IANA timezone, or whose opening posts the API user cannot edit, are skipped with a reason. Event dates are parsed from the `[event]` block in Discourse's `/raw/{topic_id}` response. `--verbose` prints the exact opening-post text inspected for each topic.
+- Recurring topics are classified and skipped during the test phase. No Luma recurrence series are created.
+- Luma registration is always closed with `registration_open: false`. A topic needs a visible Pretix RSVP link before it can create or update a Luma event; the sync skips otherwise. The top and bottom of the Luma description each show a direct Pretix RSVP link and a Forum link for updates and discussion. Promotion copy links to the Forum post, where attendees follow the Pretix RSVP link.
+- The general Luma sync uses public-read checks to determine visibility and skips creating new events for non-readable topics. Forum-first provisioning has a separate release signal: membership in Events or one of its subcategories. A public Sandbox topic therefore remains a draft/test topic and gets a private, unlisted Luma event. Once the Forum topic moves under Events, the selected sync reconciles Luma visibility to public. The OpenAPI contract documents `visibility` and `registration_open`; it does not document an `is_visible` request field. Luma registration is always closed.
+- Forum publication is a human Community Team action and the release gate; the CLI does not move the topic or send Forum notifications. The sync treats HTTP 401, 403, or 404 from its unauthenticated topic JSON check as not public; unexpected status, response, or network errors stop the plan before writes.
+- A bold `Venue:` line in the Forum post is copied to Luma as a manual in-person address when structured location metadata is absent. Review the proposed plan and page after the first sync because free-text addresses may need correction.
+- The tool never deletes or cancels Luma events. Missing, deleted, or untagged Forum topics do not trigger Luma deletion.
+
+**Stateless matching:** No local database is used. The script appends a marked Luma link footer to the Forum opening post and includes the canonical Forum topic link in the Luma description. On each run, it paginates the Forum and Luma event inventories and matches first by Forum topic link in the Luma description, then by the Luma URL saved in Forum metadata or the managed footer. Public URLs containing an Luma event ID are matched directly to the inventory's event ID; other saved URLs are matched by public URL or slug, with entity lookup as a final fallback restricted to the target calendar inventory. If a source-to-Luma match is ambiguous, it skips the topic for review rather than creating a duplicate. If Luma creation succeeds but updating the Forum footer fails, the Forum URL already in the Luma description lets a later run rediscover the event.
+
+**API handling and logs:** The script reuses shared Discourse request helpers, including HTTPS, connection retries, same-origin GET redirect handling, and `429` handling. A separate unauthenticated Discourse client checks whether event topics are publicly readable; it never sends the API key and validates same-origin redirects. HTTP 401, 403, and 404 mean not public; other failures stop the plan before writes. Public-read state is checked again immediately before each apply, and a changed result aborts that action. The sync fetches category 8 once: Discourse's default category topic listing includes topics from descendant categories, then paginates the combined result. Forum pagination detects repeated pages and overlapping topics, verifies a stable reported `topic_count` when provided, confirms the final count, and stops with an error after the shared 1,000-page safety limit. Its Discourse error mode suppresses response bodies. Luma requests are paced below the documented calendar-key limit; the Luma request layer owns its bounded retries, honors `Retry-After`, retries safe reads with backoff, and does not retry ambiguous failed writes. The shared HTTP client has connection retries disabled for Luma so failures are not retried twice. Both inventories use pagination and detect repeated cursors/pages. Logs include pre-flight status, pagination counts, action, Forum topic ID, Luma event ID and URL, Forum link-update status, and duration; successful apply output also prints the public Luma URL and whether the Forum opening post was updated or already current. Response bodies, credentials, and attendee data are not logged.
+
+### 4.4 SSO Authentication
 
 Authentication is provided by the separate `meetup-pretix-discourse-auth` plugin. This repository provisions the Forum and Pretix resources used by that plugin; it does not implement or diagnose the SSO flow.
 
@@ -396,6 +399,8 @@ Trailing slash rules:
 
 **Timeout:** 10 seconds on all requests.
 
+Pretix `next` links must stay on the configured host and within the organizer API path. If a TLS-terminated Pretix deployment returns an `http://` next link for the same host, the client upgrades it to the configured HTTPS origin before sending the API token. Other hosts, ports, and paths are rejected.
+
 **Response Handling:**
 
 | Status | Behavior |
@@ -413,14 +418,12 @@ Trailing slash rules:
 | `GET` | `event_meta_properties` | List meta properties |
 | `POST` | `event_meta_properties` | Create `forum_topic_url` property |
 | `GET` | `events/{slug}/item_meta_properties` | List event item metadata properties |
-| `POST` | `events/{slug}/item_meta_properties` | Create template wallet-pass back-field property |
 | `GET` | `events` | Check existence among events visible to the configured API token |
-| `POST` | `events?clone_from={template}` | Create event cloned from template |
+| `POST` | `events?clone_from={template}` | Create event cloned from the template |
 | `PATCH` | `events/{slug}` | Update event (publish, set name) |
 | `PATCH` | `events/{slug}/settings` | Update template checkout settings |
 | `GET` | `events/{slug}/items` | List ticket items |
 | `POST` | `events/{slug}/items` | Create ticket item |
-| `PATCH` | `events/{slug}/items/{id}` | Set Forum link in wallet pass metadata (only with `--forum`) |
 | `GET` | `events/{slug}/quotas` | List quotas |
 | `POST` | `events/{slug}/quotas` | Create quota |
 | `PATCH` | `events/{slug}/quotas/{id}` | Update quota size |
@@ -463,8 +466,8 @@ Same typed contract as Pretix. Duplicate creation errors are not swallowed; prov
 | `DELETE` | `invites/{id}.json` | Remove an exact archived-city invite during one-time cleanup |
 | `DELETE` | `admin/groups/{id}.json` | Remove an exact archived-city attendee or organiser group |
 | `DELETE` | `categories/{id}.json` | Remove the exact archived-city subcategory and its auto-created About topic |
-| `POST` | `posts.json` | Create forum topic (only with `--forum`) |
-| `PUT` | `posts/{id}.json` | Update post content (only with `--forum`) |
+| `PUT` | `posts/{id}.json` | Add verified Pretix/Luma links to the existing opening post |
+| `GET` | `t/{id}.json`, `raw/{id}` | Validate the topic, author, metadata, and event content |
 
 **SSO Toolkit Additional Endpoints (urllib):**
 
@@ -481,11 +484,16 @@ Same typed contract as Pretix. Duplicate creation errors are not swallowed; prov
 
 | Input | Rule | Enforcement Point |
 |---|---|---|
-| `--city` | `^[a-z]+$`, registered in `CITIES` | Reject before API calls or mutations |
-| `--date` | Valid ISO-8601 | `datetime.fromisoformat()` — raises `ValueError` |
-| `--capacity` | Integer | `argparse type=int` — rejects non-integers |
-| `--organiser` | Optional Discourse username | Required with `--forum`; membership-checked, then used as the Discourse `Api-Username` |
-| `--forum` | Boolean flag | When present, create the Forum topic and backlinks; absent by default |
+| `--city` | City slug, lowercased then checked against the canonical registry | Reject unknown slugs before Forum write |
+| `--date`, Event `start`/`end` | Local ISO date-time with no UTC offset; end later than start; no ambiguous/nonexistent DST time | Shared local-time and IANA timezone validation |
+| `--capacity` / hidden metadata | Positive integer | CLI parse and Forum source validation |
+| `--organiser` | Valid Forum username in `meetup-all-organizers` and the city's `meetup-organisers-{city}`; must own opening post | Both Forum group checks and post-author check |
+| Forum title/Event `name` | Exactly one Event block; topic title and first H2 match `name` | Forum source validation |
+| Event schedule | Parsed from the Event block; end later than start, IANA timezone valid, DST gaps/folds rejected | Forum source validation |
+| CFP | Nonempty and obvious placeholders rejected; clarity is human-reviewed. Agenda is not validated during draft provisioning and must be reviewed before announcement. | Forum source validation and review checklist |
+| RSVP link | Pending placeholder before provisioning; then visible Pretix URL must equal hidden metadata | Forum source validation |
+| `--forum-topic` | HTTPS `forum.ansible.com` topic URL in any category | URL parser and Forum topic lookup |
+| `--apply` | Boolean flag | Requires `--forum-topic`, an interactive terminal, and explicit confirmation |
 
 ### SSO Security
 
@@ -500,92 +508,28 @@ The separate `meetup-pretix-discourse-auth` plugin owns SSO signature, nonce, ra
 ### Attack and Misconfiguration Model
 
 - A Pretix lookup returning an error or unknown status is never treated as proof that an event does not exist; the operation stops with `ApiError`.
-- A city slug must match `^[a-z]+$`, be registered in `CITIES`, and match its Pretix team display-name suffix normalized with Unicode NFKD, retaining only ASCII letters and lowercasing (`New York` → `newyork`, `São Paulo` → `saopaulo`). When a suffix starts with the branding prefix `Ansible `, the auth plugin also tries the suffix without that prefix (`Ansible Benelux` → `benelux`). Update and deploy this tooling registry before provisioning or event creation. The auth plugin is city agnostic and resolves existing city teams dynamically; adding a city requires no edits or release in `pretix-discourse-auth`.
-- The auth plugin accepts only exact `^meetup-organisers-([a-z]+)$` Forum group claims for city access. The Pretix phase creates or retrieves control-panel accounts for Forum usernames in the plugin's `BOOTSTRAP_ADMIN_USERNAMES` constant; an existing Pretix site administrator must manually set `is_staff` for any account that needs site-wide administration. Group claims cannot grant `is_staff`. Staff privileges also come from Pretix's `Ansible Meetup Staff` team. Organizers, staff-team members, and existing Pretix staff require a signed `confirmed_2fa=true` assertion. Every claimed organiser group must resolve to a unique Pretix team or that organizer login is denied; missing teams, duplicate teams, and normalization collisions fail closed.
+- A city slug must match `^[a-z]+$`, be registered in `CITIES`, and equal its Pretix team display-name suffix normalized with Unicode NFKD, retaining only ASCII letters and lowercasing (`New York` → `newyork`, `São Paulo` → `saopaulo`). Update and deploy this tooling registry before provisioning or event creation. The auth plugin is city agnostic and resolves existing city teams dynamically; adding a city requires no edits or release in `pretix-discourse-auth`.
+- The auth plugin accepts only exact `^meetup-organisers-([a-z]+)$` Forum group claims for city access. Staff privileges come only from Pretix's `Ansible Meetup Staff` team or Pretix-managed `is_staff`; Forum claims cannot grant them. Organizer, staff-team, and Pretix staff accounts require a signed `confirmed_2fa=true` assertion. Every claimed organiser group must resolve to a unique Pretix team or that organizer login is denied; missing teams, duplicate teams, and normalization collisions fail closed.
 - The auth callback limits requests to 10 weighted attempts per client IP per 60 seconds; signature and nonce failures count twice. Rate-limit state uses the shared Pretix cache and fails closed if the cache is unavailable.
 - Discourse groups are reconciled by name on every provisioning run. Organiser groups are hidden (level 4), have staff-only member lists (level 3), and are managed by Forum admins; attendee groups and their member lists are staff-only (level 3). Organiser group permissions and moderator assignments are removed from every category except that group's own city subcategory. City Pretix teams are reconciled to the exact canonical event slug pattern; the Pretix-only staff team retains access to all events and is never populated by Forum claims. Provisioning errors are fatal.
 - Non-local `PRETIX_URL` values must use HTTPS so API tokens are not sent over cleartext HTTP.
 - Pretix session expiry is controlled by Pretix core, not its organizer API. The auth plugin disables “keep me logged in” and sets a browser-session cookie; Pretix core enforces its configured relative idle timeout (three hours in this deployment) and 12-hour absolute limit. Changing the absolute limit requires a Pretix server override, so `provision_environment.py` does not attempt to set an unsupported API field.
 
-### Known Accepted Risks
-
-1. **`run_as` scope:** `create_event.py --forum --organiser` impersonates the selected Discourse user when posting. Membership is validated first; API key scope remains important.
-
 ---
 
 ## 7. Forum Post Template
 
-The forum post created by `create_event.py` has two distinct zones separated by a horizontal rule (`---`):
+The CLI prints Markdown for the organizer to post manually in the chosen Forum category. The post includes one Discourse Event block with `start`, `end`, `timezone`, and `name`, followed by one hidden editable `meetup-event-meta:v1` HTML comment. The comment stores the lowercase city slug, capacity, organizer username, Pretix URL, and Luma URL. The generated post has no duplicate Details table; the Event block displays the schedule. Topic validation groups pass/fail/skip rows for the Forum topic, schedule, metadata, organizer, post title, CFP, and RSVP checks. It reports all independent failures together with a final summary; fix the failed rows before retrying. The agenda is not validated during draft provisioning.
 
-**Zone 1: Event Widget**
+The body includes Venue, Agenda, Call for proposals, RSVP, accessibility/travel prompts, and Code of Conduct. The agenda may be incomplete during draft provisioning; complete and review it before announcement. The CFP section heading must be `### Call for proposals` or `## Share your story`. Humans remain responsible for deciding whether the agenda is clear and the CFP instructions make sense. The title must match the Event block name.
 
-```markdown
-[event start="{start_str}" end="{end_str}" timezone="{event_timezone}" minimal="true" name="{event_name}" url="https://link-pending.local"]
-[/event]
-```
-
-- `minimal="true"`: Shows compact event widget without Interested/Attending buttons.
-- No `status="public"`: Prevents RSVP buttons (RSVP is handled by Pretix).
-- When `--forum` is enabled, `url` is initially a placeholder and is replaced with the Forum topic URL in Phase 3.
-
-**Zone 2: Forum Event Content**
-
-```markdown
-## Welcome to Ansible Meetup {City}!
-
-Join us for an evening of automation, collaboration, and community! ...
-
-### What to Expect
-- **Engaging Talks**: ...
-- **Networking**: ...
-- **Q&A**: ...
-- **Community**: ...
-
-### Location
-**Venue details will be announced soon!** ...
-
-### Agenda
-* *Speaker 1: TBD*
-* *Speaker 2: TBD*
-*(Want to give a talk? Reply below with your proposal!)*
-
-### RSVP
-**[Click here to RSVP via Pretix]({pretix_public_url})**
-**Please note:** To help us manage venue capacity ...
-
-### Connect
-Have questions? Want to propose a talk? ...
-```
-
-**Placeholder Replacements (Phase 3):**
-
-| Placeholder | Replacement |
-|---|---|
-| `url="https://link-pending.local"` | `url="{forum_url}"` |
-| RSVP and share placeholders | With `--forum`, link to the Pretix event and Forum topic; otherwise use the Pretix event URL |
-
-When `--forum` is enabled, the Forum post is the event content source. Pretix stores `forum_topic_url` as a backlink and does not receive a copy of the Forum content. Without the flag, no Forum post or backlink is created.
+Before provisioning, RSVP shows a placeholder. The provisioning command replaces it with the Pretix link and fills Pretix/Luma metadata. No social-share section or composer links are added. The Event block remains the authority for date/time; the source post remains the authority for details and event description.
 
 ---
 
-## 8. Social Media Copy Specification
+## 8. Event Link Behavior
 
-Generated after successful event provisioning. Printed to stdout for manual copy-paste.
-
-| Platform | Char Limit | Hashtags | Link Target | Fallback |
-|---|---|---|---|---|
-| **X / Twitter** | 280 | `#Ansible #Meetup #OpenSource` | Forum URL with `--forum`, otherwise Pretix URL | Shorter text if over limit |
-| **Bluesky** | 300 | `#Ansible #DevOps #Automation` | Forum URL with `--forum`, otherwise Pretix URL | Shorter text if over limit |
-| **Mastodon** | 500 | `#Ansible #Meetup #DevOps #Automation #OpenSource #InfrastructureAsCode` | Forum URL with `--forum`, otherwise Pretix URL | None (always fits) |
-| **LinkedIn** | None | `#Ansible #DevOps #Automation #InfrastructureAsCode #CommunityMeetup` | Forum URL with `--forum`, otherwise Pretix URL | None |
-| **Reddit** | None | None (markdown) | Forum URL with `--forum`, otherwise Pretix URL | None |
-| **Hacker News** | None | None | Forum URL with `--forum`, otherwise Pretix URL | Title only, link on separate line |
-
-All platforms link to the Forum URL when a topic is created; otherwise they link directly to the Pretix event.
-
-X and Bluesky include a fallback mechanism: if the primary text exceeds the character limit, a shorter version is used. Character count is printed after each payload.
-
----
+The Forum post is the event discussion and update page. Its visible Pretix link is the RSVP route. The Luma page links directly to Pretix and the Forum at both the top and bottom of its description. The event tooling does not generate social-share copy or composer links.
 
 ## 9. Non-Functional Requirements
 
@@ -615,7 +559,7 @@ X and Bluesky include a fallback mechanism: if the primary text exceeds the char
 
 - **Formatter:** `ruff format` (line-length 120).
 - **Linter:** `ruff check` with rules `E`, `F`, `B`, `S`, `T20`, `DTZ`, `UP`, `SIM`, and `G`.
-- **Per-file ignores:** test assertions (`S101`); event social-copy output and long lines (`T201`, `E501`); the Meetup Pro credential example (`S105`); and long organiser export output (`E501`).
+- **Per-file ignores:** test assertions (`S101`); event CLI output and long lines (`T201`, `E501`); the Meetup Pro credential example (`S105`); and long organiser export output (`E501`).
 - **Import ordering:** CI does not run a separate isort check.
 
 ### Testing
@@ -629,7 +573,7 @@ X and Bluesky include a fallback mechanism: if the primary text exceeds the char
   - City registries in `tools/common/cities.py`: active cities resolve by slug, archived cities do not; required fields and coordinates validate; active country names match the expected set; sections stay sorted; accepted Unicode spellings are preserved; active and archived slugs do not overlap.
   - Pretix URL building: trailing slashes, query strings, double slashes, empty endpoint.
   - Discourse URL building: slash stripping, nested paths.
-  - `pre_flight_checks`: both vars set, missing discourse key, `require_discourse=False`.
+  - `pre_flight_checks`: both vars set and Pretix inventory read, missing discourse key, `require_discourse=False`, invalid Pretix token rejected before workflow work.
 
 ### Dependencies
 
@@ -650,15 +594,14 @@ GitHub Actions uses `astral-sh/setup-uv` to select Python 3.13, then runs `uv sy
 
 ## 10. Checkout Experience Configuration
 
-For events created from the current Meetup template, the public Pretix shop and embedded widget require an Ansible Forum sign-in before order placement. The checkout displays a sign-in step, redirects the attendee through DiscourseConnect, then returns to the selected tickets with the cart intact. The plugin creates or retrieves a Pretix customer account by stable Forum user ID, links the customer to the cart/order, and records the Forum-authenticated customer session. Pretix checks this step server-side before order confirmation, so password login alone cannot satisfy it. Invalid, cancelled, expired, and replayed callbacks fail closed.
+The Pretix public shop and embedded widget require an Ansible Forum sign-in before order placement for events cloned from the current Meetup template. Pretix redirects attendees through DiscourseConnect and returns them to the selected event with the cart intact. The plugin creates or retrieves the Pretix customer from the stable Forum user ID and binds that customer to the cart and order. Pretix checks sign-in server-side before confirming an order; a Pretix password login alone does not satisfy the requirement. Invalid, cancelled, expired, and replayed callbacks fail closed.
 
-After sign-in, the checkout shows the event name, a single editable full-name field, and the RSVP action. There is no email confirmation, payment, invoice-address, or copy-answers step. The attendee receives a confirmation email with the QR code and ICS calendar attachment. Organizer-issued orders through Pretix admin or API remain administrative actions and do not use public checkout enforcement.
+After sign-in, checkout shows the event name, required editable attendee name fields in the format configured by Pretix, and the RSVP action. There is no email confirmation, payment, invoice-address, or copy-answers step. The attendee receives a confirmation email with a QR code and ICS calendar attachment. Organizer-issued Pretix admin/API orders remain administrative actions and do not use public checkout enforcement.
 
 **Name Behavior:**
-- Pre-populated from DiscourseConnect `name` field during sign-in.
+- Pre-populated from the DiscourseConnect `name` field during sign-in.
 - User CAN edit their name during Pretix checkout.
 - Edits are stored ONLY in Pretix. The Discourse profile is NEVER modified.
-- Uses `name_scheme: "full"` — single text field, not given/family split.
 
 **The checkout settings are enforced on the template and inherited by cloned events; see the master template table in Section 3.3. The event creation workflow also adjusts the event quota to the requested capacity.**
 
@@ -666,35 +609,13 @@ After sign-in, the checkout shows the event name, a single editable full-name fi
 
 ## 11. Implicit Assumptions & Shortcuts
 
-### Retry boundaries
-
-Pretix requests and non-429 Forum/Meetup failures are not retried. Forum API requests retry HTTP 429 at most three times after the initial attempt; if rate limiting persists, the command fails. Meetup GraphQL waits 60 seconds and retries HTTP 429 indefinitely; other non-200 responses are logged and produce an empty object. There is no general retry queue or circuit breaker.
-
-### Recovery after Partial Failure
-
-`create_event.py` validates configuration and remote prerequisites before mutation. When `--forum` is enabled and Pretix event creation fails after the Discourse topic was created, it attempts to delete that topic. If cleanup fails, an operator must remove the orphan before retrying. Later API failures can still leave a partially configured event and must be resolved before announcing it.
-
-The script aborts on API errors. Review the event and, when `--forum` was used, the Forum topic before announcing it; later mutations can leave partially configured resources that require operator repair.
-
-### Partial Pagination
-
-The `teams` list endpoint is paginated via `pretix_list_all`. Other list endpoints (`items`, `quotas`, `event_meta_properties`) still assume results fit in a single page (<50 results). At scale, these may need migration to `pretix_list_all`.
-
 ### Template Must Exist Before Event Creation
 
-`create_event.py` passes `clone_from=ansible-meetup-template-v6` as a query parameter. It checks that the template exists before mutation. Run `provision_environment.py` to create or reconcile it.
+`create_event.py` passes `clone_from=ansible-meetup-template-v6` as a query parameter. It checks that the template exists before mutation. Run `provision_environment.py` to create or reconcile it, including the Forum SSO plugin and required checkout setting.
 
 ### Hardcoded Cities Registry
 
 The `CITIES` tuple is defined in `tools/common/cities.py` as `MEETUP_PRO_CITIES + ADDED_CITIES`. Add an active Meetup Pro city to `MEETUP_PRO_CITIES`; add another active city, including a reactivated archived location, to `ADDED_CITIES`. `ARCHIVED_CITIES` is reference data only and is not provisioned. Adding an active city requires a code change and deployment in this repo, followed by provisioning of its Forum group and Pretix team. The auth plugin resolves city teams dynamically and requires no city-specific code change or release. There is no database, config file, or API for dynamic city management.
-
-### Social Media Output
-
-Social media copy is printed to stdout. There is no file output, clipboard integration, or API posting. The operator manually copies and pastes into each platform.
-
-### Event Duration Fixed at 3 Hours
-
-`create_event.py` hardcodes `end_dt = dt + timedelta(hours=3)`. There is no CLI argument for event duration.
 
 ### Currency
 
@@ -702,17 +623,17 @@ All events use `"currency": "USD"` (inherited from the template). No per-city cu
 
 ---
 
-## 12. Open Questions & Clarifications
+## 12. Operational Assumptions & Remaining Questions
 
-### Q1: Partial Failure Compensation
+### Partial failure recovery
 
-With `--forum`, the script attempts compensating cleanup if Pretix event creation fails. If the cleanup API call also fails, delete the topic manually before retrying. Unknown Pretix event state is fatal and never treated as absence.
+The Forum-first flow is designed for idempotent retry using the Forum backlink in Pretix metadata and the Forum topic URL in Luma description. Operators still inspect every service after an interrupted write and before releasing the Forum topic. Unknown Pretix/Luma state is never treated as absence.
 
-### Q2: Scale & Pagination
+### Scale & pagination
 
-**How many cities will this system support at maturity?** The current implementation performs sequential reconciliation. See “Partial Pagination” above for list-endpoint limits to consider as the city count grows.
+**How many cities will this system support at maturity?** The current implementation reads paginated inventories and reconciles events sequentially; monitor API latency and rate limits as the city count grows.
 
-### Q3: Cities Registry Storage
+### City registry
 
 Who adds new cities? Should the registry be:
 - **Hardcoded** (current) — requires code deployment for each new city.
@@ -720,19 +641,15 @@ Who adds new cities? Should the registry be:
 - **Discourse-driven** — auto-discover cities from existing `meetup-organisers-*` groups.
 - **Database** — for API-managed CRUD.
 
-### Q5: Event Duration
-
-Event duration is hardcoded at 3 hours. **Should the rebuild accept a `--duration` CLI argument?** Most meetups are 2-3 hours, but unconferences or all-day workshops may need longer.
-
-### Q6: Pretix staff team
+### Pretix staff team
 
 The provisioner creates `Ansible Meetup Staff` with access to all meetup events. Only Pretix admins manage its membership. The Forum contains no `meetup-admin` or `meetup-staff` groups, and the auth plugin never maps Forum groups to this team.
 
-### Q7: Pretix API Rate Limits
+### Pretix API rate limits
 
 What are the Pretix instance's API rate limits? `provision_environment.py` makes multiple API calls per city during reconciliation. At 50 cities, that's hundreds of sequential requests. **Do we need request throttling or backoff?** What about the Discourse API rate limits?
 
 
 ## Canonical documentation
 
-This specification is maintained in the Ansible Meetup documentation repository. When requested with `--forum`, the Forum event topic is the canonical event information page. It links to Pretix for RSVP, and Pretix stores a backlink to the Forum topic; event details do not synchronize between the systems.
+This specification is maintained in the Ansible Meetup documentation repository. For the Forum-first workflow, the Forum topic is the canonical event information page and Pretix stores its backlink. The Forum Event block is authoritative for name and schedule; service URLs and capacity are recorded in editable hidden Forum metadata. Pretix remains the RSVP service; Luma is a discovery listing with registration closed.

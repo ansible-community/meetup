@@ -39,6 +39,18 @@ class TestCityInfoSlug:
             CityInfo(region="Europe", country="UK", slug="new-york", city="New York", timezone="Europe/London")
 
 
+class TestCityInfoFrozen:
+    def test_cannot_modify_city(self) -> None:
+        city = CityInfo(region="Europe", country="UK", slug="london", city="London", timezone="Europe/London")
+        with pytest.raises(AttributeError):
+            city.city = "Manchester"  # type: ignore[misc]
+
+    def test_cannot_modify_region(self) -> None:
+        city = CityInfo(region="Europe", country="UK", slug="london", city="London", timezone="Europe/London")
+        with pytest.raises(AttributeError):
+            city.region = "Americas"  # type: ignore[misc]
+
+
 class TestCityInfoCoordinates:
     def test_coordinates_must_be_a_pair(self) -> None:
         with pytest.raises(ValueError, match="both latitude and longitude"):
@@ -53,28 +65,17 @@ class TestCityInfoCoordinates:
             CityInfo("Europe", "UK", "london", "London", "Europe/London", latitude, longitude)
 
 
-class TestCityInfoFrozen:
-    def test_cannot_modify_city(self) -> None:
-        city = CityInfo(region="Europe", country="UK", slug="london", city="London", timezone="Europe/London")
-        with pytest.raises(AttributeError):
-            city.city = "Manchester"  # type: ignore[misc]
-
-    def test_cannot_modify_region(self) -> None:
-        city = CityInfo(region="Europe", country="UK", slug="london", city="London", timezone="Europe/London")
-        with pytest.raises(AttributeError):
-            city.region = "Americas"  # type: ignore[misc]
-
-
 class TestGetCity:
     def test_lowercase_slug_match(self) -> None:
         result = get_city("london")
         assert result is not None
         assert result.city == "London"
 
-    def test_rejects_non_lowercase_input(self) -> None:
-        assert get_city("London") is None
-        assert get_city("LONDON") is None
-        assert get_city("lOnDoN") is None
+    def test_accepts_case_insensitive_input(self) -> None:
+        for name in ("London", "LONDON", "lOnDoN"):
+            result = get_city(name)
+            assert result is not None
+            assert result.slug == "london"
 
     def test_not_found(self) -> None:
         assert get_city("atlantis") is None
@@ -125,6 +126,1310 @@ class TestLumaApiHelpers:
 
         with pytest.raises(ansible_events_lib.ApiError, match="repeated cursor"):
             list(pages)
+
+
+class TestDiscoursePublicRead:
+    def test_topic_is_public_when_anonymous_json_request_returns_matching_topic(self, monkeypatch):
+        from tools.common import ansible_events_lib
+
+        response = Mock(status_code=200, headers={})
+        response.json.return_value = {"id": 123, "title": "Public meetup"}
+        request = Mock(return_value=response)
+        monkeypatch.setattr(ansible_events_lib.DISCOURSE_PUBLIC_CLIENT, "request", request)
+
+        assert ansible_events_lib.discourse_topic_is_public(123) is True
+        request.assert_called_once_with("GET", "/t/123.json")
+        assert "Api-Key" not in ansible_events_lib.DISCOURSE_PUBLIC_CLIENT.session.headers
+        assert "Api-Username" not in ansible_events_lib.DISCOURSE_PUBLIC_CLIENT.session.headers
+
+    @pytest.mark.parametrize("status_code", [401, 403, 404])
+    def test_restricted_or_missing_topic_is_not_public(self, monkeypatch, status_code):
+        from tools.common import ansible_events_lib
+
+        monkeypatch.setattr(
+            ansible_events_lib.DISCOURSE_PUBLIC_CLIENT,
+            "request",
+            Mock(return_value=Mock(status_code=status_code, headers={})),
+        )
+
+        assert ansible_events_lib.discourse_topic_is_public(123) is False
+
+    def test_topic_public_read_probe_retries_rate_limit(self, monkeypatch):
+        from tools.common import ansible_events_lib
+
+        limited = Mock(status_code=429, headers={"Retry-After": "0"})
+        success = Mock(status_code=200, headers={})
+        success.json.return_value = {"id": 123}
+        request = Mock(side_effect=[limited, success])
+        monkeypatch.setattr(ansible_events_lib.DISCOURSE_PUBLIC_CLIENT, "request", request)
+        monkeypatch.setattr(ansible_events_lib.time, "sleep", Mock())
+
+        assert ansible_events_lib.discourse_topic_is_public(123) is True
+        assert request.call_count == 2
+
+    def test_topic_public_read_probe_fails_closed_for_unexpected_topic(self, monkeypatch):
+        from tools.common import ansible_events_lib
+
+        response = Mock(status_code=200, headers={})
+        response.json.return_value = {"id": 456}
+        monkeypatch.setattr(ansible_events_lib.DISCOURSE_PUBLIC_CLIENT, "request", Mock(return_value=response))
+
+        with pytest.raises(ansible_events_lib.ApiError, match="unexpected topic"):
+            ansible_events_lib.discourse_topic_is_public(123)
+
+    def test_topic_public_read_probe_treats_login_redirect_as_private(self, monkeypatch):
+        from tools.common import ansible_events_lib
+
+        response = Mock(status_code=302, headers={"Location": "/login?return_path=%2Ft%2F123"})
+        monkeypatch.setattr(ansible_events_lib.DISCOURSE_PUBLIC_CLIENT, "request", Mock(return_value=response))
+
+        assert ansible_events_lib.discourse_topic_is_public(123) is False
+
+    def test_topic_public_read_probe_rejects_cross_origin_redirect(self, monkeypatch):
+        from tools.common import ansible_events_lib
+
+        response = Mock(status_code=302, headers={"Location": "https://attacker.example/login"})
+        monkeypatch.setattr(ansible_events_lib.DISCOURSE_PUBLIC_CLIENT, "request", Mock(return_value=response))
+
+        with pytest.raises(ansible_events_lib.ApiError, match="outside the configured Forum origin"):
+            ansible_events_lib.discourse_topic_is_public(123)
+
+
+class TestLumaSync:
+    @pytest.fixture(autouse=True)
+    def public_forum_topic_by_default(self, monkeypatch):
+        from tools.events import sync_luma
+
+        monkeypatch.setattr(sync_luma, "discourse_topic_is_public", lambda _topic_id: True)
+
+    @pytest.mark.parametrize(
+        ("value", "timezone", "expected"),
+        [
+            ("2030-03-31T01:30:00", "Europe/London", None),
+            ("2030-10-27T01:30:00", "Europe/London", None),
+            (
+                "2030-03-31T02:30:00",
+                "Europe/London",
+                "2030-03-31T02:30:00+01:00",
+            ),
+        ],
+    )
+    def test_parse_datetime_rejects_nonexistent_and_ambiguous_local_times(self, value, timezone, expected):
+        from tools.events import sync_luma
+
+        parsed = sync_luma._parse_datetime(value, timezone)
+
+        if expected is None:
+            assert parsed is None
+        else:
+            assert parsed is not None
+            assert parsed.isoformat() == expected
+
+    def test_topic_with_invalid_local_end_time_is_marked_unsafe(self):
+        from tools.events import sync_luma
+
+        topic = {
+            "id": 123,
+            "title": "London meetup",
+            "slug": "london-meetup",
+            "post_stream": {"posts": [{"id": 456, "post_number": 1, "can_edit": True}]},
+        }
+        raw = (
+            '[event start="2030-03-31T00:30:00" end="2030-03-31T01:30:00" '
+            'timezone="Europe/London" name="London meetup"]\n[/event]'
+        )
+
+        event = sync_luma._topic_event(topic, topic, raw)
+
+        assert event is not None
+        assert event.source_error == "event end date/time is invalid or falls in a DST gap/fold"
+
+    @pytest.mark.parametrize(
+        ("title", "tags", "expected_type"),
+        [
+            ("Ansible meetup", ["meetup"], "meetup"),
+            ("Ansible conference", ["conference"], "conference"),
+            ("Community meeting", ["meeting"], "meeting"),
+            ("Virtual community event", ["virtual-event"], "virtual event"),
+            ("Community gathering", [], "other"),
+            ("Weekly Ansible meetup", ["meetup"], "recurring"),
+        ],
+    )
+    def test_classifies_supported_event_types(self, title, tags, expected_type):
+        from tools.events import sync_luma
+
+        topic_id = 123
+        topic = {
+            "id": topic_id,
+            "title": title,
+            "tags": tags,
+            "post_stream": {"posts": [{"id": 456, "post_number": 1, "can_edit": True}]},
+        }
+
+        event = sync_luma._topic_event(topic, topic, "No event metadata")
+
+        assert event is not None
+        assert event.event_type == expected_type
+
+    def test_extracts_raw_opening_post_from_forum_endpoint_response(self):
+        from tools.events import sync_luma
+
+        raw_response = (
+            "MeetupBot | 2026-03-03 17:27:21 UTC | #1\n\n"
+            '[event start="2026-03-26T19:00:00-04:00" end="2026-03-26T21:00:00.000-04:00" '
+            'timezone="America/New_York" status="public" minimal="true" name="AIOps AAP MCP Server capabilities" '
+            'url="https://www.meetup.com/ansible-atlanta/events/313523351/"]\n'
+            "[/event]\n\n## AIOps AAP MCP Server capabilities\n\nEvent Details:\n"
+            "-------------------------\n\n"
+            "Reply author | 2026-03-03 18:00:00 UTC | #2\n\nReply-only content.\n"
+        )
+
+        raw = sync_luma._opening_post_raw(raw_response)
+
+        assert raw.startswith('[event start="2026-03-26T19:00:00-04:00"')
+        assert raw.endswith("Event Details:")
+        assert "MeetupBot |" not in raw
+        assert "-------------------------" not in raw
+        assert "Reply-only content." not in raw
+
+    def test_raw_topic_without_opening_post_header_is_rejected(self):
+        from tools.events import sync_luma
+
+        with pytest.raises(sync_luma.ApiError, match="did not contain opening post #1"):
+            sync_luma._opening_post_raw("Reply author | 2026-03-03 18:00:00 UTC | #2\n\nReply")
+
+    def test_raw_event_block_builds_plan_and_verbose_prints_inspected_text(self, monkeypatch, capsys):
+        from tools.events import sync_luma
+
+        raw_response = (
+            "MeetupBot | 2026-03-03 17:27:21 UTC | #1\n\n"
+            '[event start="2026-03-26T19:00:00-04:00" end="2026-03-26T21:00:00-04:00" '
+            'timezone="America/New_York" status="public" minimal="true"]\n'
+            "[/event]\n\n[RSVP via Pretix](https://rsvp.ansible.com/ansible-meetups/atlanta-mar-2026/)\n\n"
+            "## AIOps AAP MCP Server capabilities\nEvent body\n"
+            "-------------------------\n"
+        )
+        topic = {
+            "id": 45418,
+            "title": "Ansible-Atlanta: AIOps AAP MCP Server capabilities [2026-03-26]",
+            "tags": [{"name": "meetup"}],
+            "post_stream": {"posts": [{"id": 138155, "post_number": 1, "can_edit": True}]},
+        }
+        raw_fetch = Mock(return_value=raw_response)
+        monkeypatch.setattr(sync_luma, "safe_discourse_text_req", raw_fetch)
+        monkeypatch.setattr(sync_luma, "list_luma_events", Mock(return_value=[]))
+
+        candidates = sync_luma.build_candidates(
+            now=sync_luma.datetime(2026, 12, 2, tzinfo=sync_luma.UTC),
+            selected_topic_ids={45418},
+            selected_topics={45418: topic},
+            verbose=True,
+        )
+
+        assert len(candidates) == 1
+        event = candidates[0]
+        assert event.start_at == sync_luma.datetime(2026, 3, 26, 19, tzinfo=sync_luma.ZoneInfo("America/New_York"))
+        assert event.end_at == sync_luma.datetime(2026, 3, 26, 21, tzinfo=sync_luma.ZoneInfo("America/New_York"))
+        assert event.timezone == "America/New_York"
+        assert event.event_type == "meetup"
+        assert event.action == "create"
+        raw_fetch.assert_called_once_with("/raw/45418")
+        output = capsys.readouterr().out
+        assert "Forum raw source topic_id=45418" in output
+        assert '[event start="2026-03-26T19:00:00-04:00"' in output
+
+    def test_empty_raw_endpoint_falls_back_to_opening_post_api(self, monkeypatch, capsys):
+        from tools.events import sync_luma
+
+        topic_id = 46894
+        topic = {
+            "id": topic_id,
+            "title": "Ansible-Minneapolis: Holiday Meetup",
+            "event": {
+                "start": "2026-12-17T18:30:00-06:00",
+                "end": "2026-12-17T20:30:00-06:00",
+                "timezone": "America/Chicago",
+            },
+            "post_stream": {"posts": [{"id": 142283, "post_number": 1, "can_edit": True}]},
+        }
+        monkeypatch.setattr(sync_luma, "safe_discourse_text_req", Mock(return_value=""))
+        fallback_request = Mock(
+            return_value={
+                "raw": "Holiday meetup details.\n\n"
+                "[RSVP via Pretix](https://rsvp.ansible.com/ansible-meetups/minneapolis-dec-2026/)\n\n"
+                "Venue: Minneapolis Community Hub"
+            }
+        )
+        monkeypatch.setattr(sync_luma, "safe_discourse_req", fallback_request)
+        monkeypatch.setattr(sync_luma, "list_luma_events", Mock(return_value=[]))
+
+        candidates = sync_luma.build_candidates(
+            now=sync_luma.datetime(2026, 12, 5, tzinfo=sync_luma.UTC),
+            selected_topic_ids={topic_id},
+            selected_topics={topic_id: topic},
+            verbose=True,
+        )
+
+        assert candidates[0].raw == (
+            "Holiday meetup details.\n\n"
+            "[RSVP via Pretix](https://rsvp.ansible.com/ansible-meetups/minneapolis-dec-2026/)\n\n"
+            "Venue: Minneapolis Community Hub"
+        )
+        assert candidates[0].action == "create"
+        assert candidates[0].location == "Minneapolis Community Hub"
+        fallback_request.assert_called_once_with("GET", "/posts/142283.json")
+        assert "Holiday meetup details." in capsys.readouterr().out
+        payload = sync_luma._create_payload(candidates[0])
+        assert "Holiday meetup details." in payload["description_md"]
+        assert "https://forum.ansible.com/t/46894" in payload["description_md"]
+
+    def test_event_without_visible_pretix_rsvp_link_is_skipped(self, monkeypatch):
+        from tools.events import sync_luma
+
+        topic = {
+            "id": 123,
+            "title": "Ansible Meetup in London",
+            "tags": ["meetup"],
+            "post_stream": {"posts": [{"id": 456, "post_number": 1, "can_edit": True}]},
+        }
+        raw = (
+            '[event start="2027-03-12T18:00:00" end="2027-03-12T21:00:00" '
+            'timezone="Europe/London"]\n[/event]\n\n'
+            "## Ansible Meetup in London\n\nAgenda\n"
+        )
+        monkeypatch.setattr(sync_luma, "safe_discourse_text_req", Mock(return_value=raw))
+        monkeypatch.setattr(sync_luma, "list_luma_events", Mock(return_value=[]))
+
+        candidates = sync_luma.build_candidates(
+            selected_topic_ids={123},
+            selected_topics={123: topic},
+        )
+
+        assert candidates[0].action == "skip"
+        assert candidates[0].reason == "Forum post has no visible Pretix RSVP link"
+
+    def test_empty_raw_endpoint_and_post_fallback_skips_candidate(self, monkeypatch):
+        from tools.events import sync_luma
+
+        topic_id = 46894
+        topic = {
+            "id": topic_id,
+            "title": "Ansible-Minneapolis: Holiday Meetup",
+            "event": {
+                "start": "2026-12-17T18:30:00-06:00",
+                "end": "2026-12-17T20:30:00-06:00",
+                "timezone": "America/Chicago",
+            },
+            "post_stream": {"posts": [{"id": 142283, "post_number": 1, "can_edit": True}]},
+        }
+        monkeypatch.setattr(sync_luma, "safe_discourse_text_req", Mock(return_value=""))
+        monkeypatch.setattr(sync_luma, "safe_discourse_req", Mock(return_value={}))
+        monkeypatch.setattr(sync_luma, "list_luma_events", Mock(return_value=[]))
+
+        candidates = sync_luma.build_candidates(
+            now=sync_luma.datetime(2026, 12, 5, tzinfo=sync_luma.UTC),
+            selected_topic_ids={topic_id},
+            selected_topics={topic_id: topic},
+        )
+
+        assert candidates[0].action == "skip"
+        assert candidates[0].reason == "opening post content is empty or unavailable"
+
+    def test_skips_when_raw_event_block_has_no_start_or_timezone(self, monkeypatch):
+        from tools.events import sync_luma
+
+        raw_response = "MeetupBot | 2026-03-03 17:27:21 UTC | #1\n\nNo event metadata.\n"
+        topic = {
+            "id": 45418,
+            "title": "Ansible-Atlanta: AIOps AAP MCP Server capabilities [2026-03-26]",
+            "tags": ["meetup"],
+            "post_stream": {"posts": [{"id": 138155, "post_number": 1, "can_edit": True}]},
+        }
+
+        monkeypatch.setattr(sync_luma, "safe_discourse_text_req", Mock(return_value=raw_response))
+        monkeypatch.setattr(sync_luma, "list_luma_events", Mock(return_value=[]))
+        candidates = sync_luma.build_candidates(
+            now=sync_luma.datetime(2026, 12, 2, tzinfo=sync_luma.UTC),
+            selected_topic_ids={45418},
+            selected_topics={45418: topic},
+        )
+
+        assert len(candidates) == 1
+        assert candidates[0].action == "skip"
+        assert candidates[0].reason == "missing start date/time or timezone"
+
+    @pytest.mark.parametrize("timezone", ["Not/A_Real_Zone", "", "../etc/passwd"])
+    def test_reports_invalid_timezone_separately_from_missing_metadata(self, monkeypatch, timezone):
+        from tools.events import sync_luma
+
+        topic_id = 45418
+        raw_response = (
+            "MeetupBot | 2026-03-03 17:27:21 UTC | #1\n\n"
+            f'[event start="2026-03-26T19:00:00" timezone="{timezone}"]\n[/event]\n'
+        )
+        topic = {
+            "id": topic_id,
+            "title": "Ansible-Atlanta event",
+            "tags": ["meetup"],
+            "post_stream": {"posts": [{"id": 138155, "post_number": 1, "can_edit": True}]},
+        }
+        monkeypatch.setattr(sync_luma, "safe_discourse_text_req", Mock(return_value=raw_response))
+        monkeypatch.setattr(sync_luma, "list_luma_events", Mock(return_value=[]))
+
+        candidates = sync_luma.build_candidates(
+            now=sync_luma.datetime(2026, 12, 3, tzinfo=sync_luma.UTC),
+            selected_topic_ids={topic_id},
+            selected_topics={topic_id: topic},
+        )
+
+        assert candidates[0].action == "skip"
+        assert candidates[0].reason == "invalid IANA timezone"
+
+    def test_rerun_matches_existing_luma_event_by_saved_public_url(self, monkeypatch):
+        from tools.events import sync_luma
+
+        topic_id = 45418
+        raw_response = (
+            "MeetupBot | 2026-03-03 17:27:21 UTC | #1\n\n"
+            '[event start="2026-03-26T19:00:00-04:00" end="2026-03-26T21:00:00-04:00" '
+            'timezone="America/New_York"]\n[/event]\n\n'
+            "[RSVP via Pretix](https://rsvp.ansible.com/ansible-meetups/atlanta-mar-2026/)\n\n"
+            "<!-- luma-sync:start -->\n\n"
+            "Also listed on Luma: [View the event](https://luma.com/ansible-baq6)\n\n"
+            "<!-- luma-sync:end -->\n"
+        )
+        topic = {
+            "id": topic_id,
+            "title": "Ansible-Atlanta AIOps capabilities",
+            "tags": ["meetup"],
+            "post_stream": {"posts": [{"id": 138155, "post_number": 1, "can_edit": True}]},
+        }
+        inventory_event = {
+            "api_id": "evt-AIzYD1NpkIPijFE",
+            "slug": "ansible-baq6",
+            "name": topic["title"],
+        }
+        monkeypatch.setattr(sync_luma, "safe_discourse_text_req", Mock(return_value=raw_response))
+        monkeypatch.setattr(sync_luma, "list_luma_events", Mock(return_value=[inventory_event]))
+        monkeypatch.setattr(
+            sync_luma,
+            "_lookup_luma_by_url",
+            Mock(side_effect=AssertionError("inventory match should avoid fallback lookup")),
+        )
+        monkeypatch.setattr(sync_luma, "_luma_event_details", Mock(return_value={"name": "old title"}))
+
+        candidates = sync_luma.build_candidates(
+            now=sync_luma.datetime(2026, 12, 2, tzinfo=sync_luma.UTC),
+            selected_topic_ids={topic_id},
+            selected_topics={topic_id: topic},
+        )
+
+        assert len(candidates) == 1
+        assert candidates[0].existing_luma == {"name": "old title"}
+        assert candidates[0].luma_event_id == "evt-AIzYD1NpkIPijFE"
+        assert candidates[0].luma_url == "https://luma.com/ansible-baq6"
+        assert candidates[0].action == "update"
+        assert sync_luma._event_url(inventory_event, "evt-AIzYD1NpkIPijFE") == "https://luma.com/ansible-baq6"
+
+    def test_rerun_recovers_luma_event_from_hidden_forum_metadata(self, monkeypatch):
+        from tools.events import create_event, sync_luma
+
+        topic_id = 47016
+        event_id = "evt-3E2DO5Q3PgwfLrU"
+        saved_luma_url = f"https://luma.com/event/{event_id}"
+        raw = (
+            '[event start="2027-02-24T18:00:00" end="2027-02-24T21:00:00" '
+            'timezone="Europe/London" name="Ansible London: Feb 2027"]\n[/event]\n\n'
+            "## Ansible London: Feb 2027\n\nAgenda\n\n"
+            "[RSVP via Pretix](https://rsvp.ansible.com/ansible-meetups/london-feb-2027/)\n\n"
+            + create_event.event_metadata(
+                city="london",
+                capacity=100,
+                organiser="gundalow",
+                pretix_url="https://rsvp.ansible.com/ansible-meetups/london-feb-2027/",
+                luma_url=saved_luma_url,
+            )
+        )
+        topic = {
+            "id": topic_id,
+            "slug": "ansible-london-feb-2027",
+            "title": "Ansible London: Feb 2027",
+            "tags": ["meetup"],
+            "category_id": 14,
+            "post_stream": {"posts": [{"id": 142578, "post_number": 1, "can_edit": True}]},
+        }
+        inventory_event = {"api_id": event_id, "name": topic["title"], "access": "manage"}
+        source_event = sync_luma._topic_event(topic, topic, raw)
+        assert source_event is not None
+        source_event.luma_is_public = False
+        current_details = sync_luma._create_payload(source_event)
+        current_details.update(inventory_event)
+        monkeypatch.setattr(sync_luma, "safe_discourse_text_req", Mock(return_value=raw))
+        monkeypatch.setattr(sync_luma, "list_luma_events", Mock(return_value=[inventory_event]))
+        lookup = Mock(side_effect=AssertionError("the event ID is present in the saved URL and inventory"))
+        monkeypatch.setattr(sync_luma, "_lookup_luma_by_url", lookup)
+        monkeypatch.setattr(sync_luma, "_luma_event_details", Mock(return_value=current_details))
+
+        candidates = sync_luma.build_candidates(
+            now=sync_luma.datetime(2026, 12, 22, tzinfo=sync_luma.UTC),
+            selected_topic_ids={topic_id},
+            selected_topics={topic_id: topic},
+            allow_private_forum_topics=True,
+            luma_is_public=False,
+        )
+
+        assert len(candidates) == 1
+        assert candidates[0].luma_event_id == event_id
+        assert candidates[0].luma_url == saved_luma_url
+        assert candidates[0].action == "link"
+        lookup.assert_not_called()
+
+    def test_forum_start_and_end_date_edits_plan_and_apply_luma_update(self, monkeypatch):
+        from tools.events import sync_luma
+
+        topic_id = 45418
+        event_url = "https://luma.com/ansible-meetup"
+        forum_url = f"https://forum.ansible.com/t/ansible-meetup/{topic_id}"
+        raw_response = (
+            "MeetupBot | 2026-12-01 12:00:00 UTC | #1\n\n"
+            '[event start="2026-10-17T19:00:00-04:00" end="2026-10-17T21:00:00-04:00" '
+            'timezone="America/New_York"]\n[/event]\n\n'
+            "[RSVP via Pretix](https://rsvp.ansible.com/ansible-meetups/test-oct-2026/)\n\n"
+            f"{sync_luma.FOOTER_START}\n\nAlso listed on Luma: [View the event]({event_url})\n\n"
+            f"{sync_luma.FOOTER_END}"
+        )
+        topic = {
+            "id": topic_id,
+            "title": "Ansible community meetup",
+            "tags": ["meetup"],
+            "post_stream": {"posts": [{"id": 138155, "post_number": 1, "can_edit": True}]},
+        }
+        event = sync_luma._topic_event(topic, topic, sync_luma._opening_post_raw(raw_response))
+        assert event is not None
+        event.forum_is_public = True
+        current_luma = sync_luma._create_payload(event)
+        current_luma.update(
+            {
+                "api_id": "evt-123",
+                "slug": "ansible-meetup",
+                "start_at": "2026-10-16T23:00:00Z",
+                "end_at": "2026-10-18T01:30:00Z",
+            }
+        )
+        inventory_event = {
+            "api_id": "evt-123",
+            "slug": "ansible-meetup",
+            "name": event.title,
+            "description_md": f"See the Forum post: {forum_url}",
+            "access": "manage",
+        }
+        monkeypatch.setattr(sync_luma, "list_forum_topics", Mock(return_value=[topic]))
+        monkeypatch.setattr(sync_luma, "safe_discourse_req", Mock(return_value=topic))
+        monkeypatch.setattr(sync_luma, "safe_discourse_text_req", Mock(return_value=raw_response))
+        monkeypatch.setattr(sync_luma, "list_luma_events", Mock(return_value=[inventory_event]))
+        monkeypatch.setattr(sync_luma, "_luma_event_details", Mock(return_value=current_luma))
+
+        candidates = sync_luma.build_candidates(
+            now=sync_luma.datetime(2026, 12, 6, tzinfo=sync_luma.UTC),
+        )
+
+        assert len(candidates) == 1
+        candidate = candidates[0]
+        assert candidate.action == "update"
+        assert candidate.reason == "Luma fields differ: Start, End"
+        assert candidate.outside_window is True
+        luma_request = Mock(return_value={})
+        monkeypatch.setattr(sync_luma, "luma_req", luma_request)
+        monkeypatch.setattr(sync_luma, "safe_discourse_req", Mock())
+
+        sync_luma._apply_one(candidate)
+
+        luma_request.assert_called_once_with(
+            "POST",
+            "/v1/events/update",
+            payload={**sync_luma._create_payload(candidate), "event_id": "evt-123"},
+        )
+        assert luma_request.call_args.kwargs["payload"]["start_at"] == "2026-10-17T23:00:00Z"
+        assert luma_request.call_args.kwargs["payload"]["end_at"] == "2026-10-18T01:00:00Z"
+        assert luma_request.call_args.kwargs["payload"]["registration_open"] is False
+
+    def test_extracts_markdown_venue_as_luma_location(self):
+        from tools.events import sync_luma
+
+        topic_id = 123
+        topic = {
+            "id": topic_id,
+            "title": "Atlanta community meetup",
+            "tags": ["meetup"],
+            "post_stream": {"posts": [{"id": 456, "post_number": 1, "can_edit": True}]},
+        }
+        raw = (
+            '[event start="2026-03-26T19:00:00-04:00" timezone="America/New_York"]\n[/event]\n\n'
+            "[RSVP via Pretix](https://rsvp.ansible.com/ansible-meetups/atlanta-mar-2026/)\n\n"
+            "**Venue:** HOBNOB Neighborhood Tavern, 1221 Ashford Crossing, Atlanta, us\n"
+        )
+
+        event = sync_luma._topic_event({"id": topic_id}, topic, raw)
+
+        assert event is not None
+        assert event.location == "HOBNOB Neighborhood Tavern, 1221 Ashford Crossing, Atlanta, us"
+        payload = sync_luma._create_payload(event)
+        assert payload["geo_address_json"] == {
+            "type": "manual",
+            "address": "HOBNOB Neighborhood Tavern, 1221 Ashford Crossing, Atlanta, us",
+        }
+        prior_luma_details = {key: value for key, value in payload.items() if key != "geo_address_json"}
+        changes = sync_luma._luma_event_changes(event, prior_luma_details)
+        assert any(change.startswith("Location:") for change in changes)
+
+    def test_luma_description_keeps_rsvp_and_forum_links_but_omits_sync_footer(self):
+        from tools.events import sync_luma
+
+        forum_url = "https://forum.ansible.com/t/atlanta-meetup/45418"
+        raw = (
+            "[RSVP via Pretix](https://rsvp.ansible.com/ansible-meetups/atlanta-mar-2026/).\n\n"
+            'Hidden details: <!-- meetup-event-meta:v1 {"pretix_url":"https://rsvp.ansible.com/atlanta/"} -->\n\n'
+            f"{sync_luma.FOOTER_START}\n\n"
+            "Also listed on Luma: [View the event](https://luma.com/event/evt-123)\n\n"
+            f"{sync_luma.FOOTER_END}"
+        )
+
+        description = sync_luma._visible_description(raw, forum_url)
+
+        pretix_url = "https://rsvp.ansible.com/ansible-meetups/atlanta-mar-2026/"
+        assert description.count(f"[Register for this event]({pretix_url})") == 2
+        assert description.count(f"[Ansible Forum event post]({forum_url})") == 2
+        assert "RSVP via Pretix" in description
+        assert "Updates and discussion" in description
+        assert "meetup-event-meta" not in description
+        assert "luma.com/event/evt-123" not in description
+
+    def test_luma_description_formats_all_forum_heading_levels(self):
+        from tools.events import sync_luma
+
+        raw = (
+            "# Event overview\n\nIntro text.\n\n"
+            "## Agenda\n\nTwo talks and networking.\n\n"
+            "### Share your story\n\nSubmit a title and short abstract.\n\n"
+            "#### RSVP\n\n[RSVP via Pretix](https://rsvp.ansible.com/london/)\n"
+        )
+
+        description = sync_luma._visible_description(
+            raw,
+            "https://forum.ansible.com/t/london/123",
+            "https://rsvp.ansible.com/london/",
+        )
+
+        assert "**Event overview**" in description
+        assert "**Agenda**" in description
+        assert "**Share your story**" in description
+        assert "**RSVP**" in description
+        assert "\n## Agenda" not in description
+
+    def test_forum_footer_refresh_is_idempotent_and_preserves_post_content(self):
+        from tools.events import sync_luma
+
+        raw = (
+            "Original Forum post content.\n\n"
+            f"{sync_luma.FOOTER_START}\n\n"
+            "Also listed on Luma: [View the event](https://luma.com/old-event)\n\n"
+            f"{sync_luma.FOOTER_END}\n"
+        )
+
+        updated = sync_luma._replace_footer(raw, "https://luma.com/new-event")
+        updated_again = sync_luma._replace_footer(updated, "https://luma.com/new-event")
+
+        assert updated_again == updated
+        assert "Original Forum post content." in updated
+        assert updated.count(sync_luma.FOOTER_START) == 1
+        assert "https://luma.com/old-event" not in updated
+        assert "https://luma.com/new-event" in updated
+
+    def test_apply_reports_public_url_and_forum_link_status(self, monkeypatch):
+        from tools.events import sync_luma
+
+        event = sync_luma.ForumEvent(
+            topic_id=45418,
+            post_id=138155,
+            title="Atlanta meetup",
+            event_type="meetup",
+            url="https://forum.ansible.com/t/atlanta-meetup/45418",
+            raw="Original post",
+            start_at=None,
+            end_at=None,
+            timezone=None,
+            location=None,
+            recurring=False,
+            can_edit=True,
+            luma_url="https://luma.com/ansible-baq6",
+            forum_is_public=True,
+            action="link",
+        )
+        discourse_update = Mock()
+        monkeypatch.setattr(sync_luma, "safe_discourse_req", discourse_update)
+        monkeypatch.setattr(sync_luma, "discourse_topic_is_public", Mock(return_value=True))
+
+        status = sync_luma._apply_one(event)
+
+        assert status == "opening post updated with Luma link"
+        discourse_update.assert_called_once()
+        assert "https://luma.com/ansible-baq6" in discourse_update.call_args.args[2]["post"]["raw"]
+
+    def test_plan_uses_event_heading_and_lists_exact_location_change(self, capsys):
+        from tools.events import sync_luma
+
+        topic_id = 123
+        topic = {
+            "id": topic_id,
+            "title": "Atlanta community meetup",
+            "tags": ["meetup"],
+            "post_stream": {"posts": [{"id": 456, "post_number": 1, "can_edit": True}]},
+        }
+        raw = (
+            '[event start="2026-03-26T19:00:00-04:00" timezone="America/New_York"]\n[/event]\n\n'
+            "[RSVP via Pretix](https://rsvp.ansible.com/ansible-meetups/atlanta-mar-2026/)\n\n"
+            "**Venue:** HOBNOB Neighborhood Tavern, 1221 Ashford Crossing, Atlanta, us\n"
+        )
+        event = sync_luma._topic_event({"id": topic_id}, topic, raw)
+        assert event is not None
+        current_luma = {
+            key: value for key, value in sync_luma._create_payload(event).items() if key != "geo_address_json"
+        }
+        event.existing_luma = current_luma
+        event.luma_url = "https://luma.com/atlanta-meetup"
+        event.action = "update"
+        event.reason = "Luma fields differ: Location"
+
+        sync_luma._print_plan([event], {topic_id}, set(), apply_requested=False)
+
+        output = capsys.readouterr().out
+        assert "## 123 — Atlanta community meetup" in output
+        assert "Would change:" in output
+        assert "Location: “(not set)” → “HOBNOB Neighborhood Tavern, 1221 Ashford Crossing, Atlanta, us”" in output
+        assert "ID      Type" not in output
+
+    def test_description_comparison_ignores_markdown_formatting_but_keeps_link_targets(self):
+        from tools.events import sync_luma
+
+        luma_separator_format = (
+            "Register on Meetup (https://www.meetup.com/ansible-atlanta/events/313523351/)\n\n"
+            "* For event details and RSVP, visit the Ansible Forum post."
+        )
+        forum_separator_format = (
+            "Register on Meetup (https://www.meetup.com/ansible-atlanta/events/313523351/)\n\n"
+            "---\n\n---\n\nFor event details and RSVP, visit the Ansible Forum post."
+        )
+        assert sync_luma._description_display(luma_separator_format) == sync_luma._description_display(
+            forum_separator_format
+        )
+        assert sync_luma._description_display(
+            "Register on Meetup (https://www.meetup.com/ansible-atlanta/events/313523351/) "
+            "--- --- For event details and RSVP, visit the Ansible Forum post."
+        ) == sync_luma._description_display(luma_separator_format)
+        assert sync_luma._description_display("**Bold**, _italic_, \x60code\x60") == "Bold, italic, code"
+        assert sync_luma._description_display("A literal file* wildcard") == "A literal file* wildcard"
+
+        topic = {
+            "id": 123,
+            "title": "Atlanta community meetup",
+            "tags": ["meetup"],
+            "post_stream": {"posts": [{"id": 456, "post_number": 1, "can_edit": True}]},
+        }
+        raw = (
+            '[event start="2026-03-26T19:00:00-04:00" timezone="America/New_York"]\n[/event]\n\n'
+            "## Event details\n\n"
+            "[Atlanta Red Hat User Group (RHUG)](RHUG) is hosting this event.\n\n"
+            "Register on [Meetup](https://www.meetup.com/ansible-atlanta/events/313523351/).\n\n"
+            "[RSVP via Pretix](https://rsvp.ansible.com/ansible-meetups/atlanta-mar-2026/)\n"
+        )
+        event = sync_luma._topic_event({"id": 123}, topic, raw)
+        assert event is not None
+        target = sync_luma._create_payload(event)
+        target["description_md"] = (
+            target["description_md"]
+            .replace("## Event details", "Event details")
+            .replace("[Atlanta Red Hat User Group (RHUG)](RHUG)", "Atlanta Red Hat User Group (RHUG)")
+        )
+
+        assert sync_luma._luma_event_changes(event, target) == []
+
+        target["description_md"] = target["description_md"].replace(
+            "https://www.meetup.com/ansible-atlanta/events/313523351/",
+            "https://www.meetup.com/ansible-atlanta/events/other/",
+        )
+        changes = sync_luma._luma_event_changes(event, target)
+        assert changes == ["Description: content differs (see readable diff)"]
+        diff = sync_luma._description_diff(target["description_md"], sync_luma._create_payload(event)["description_md"])
+        assert any("events/other/" in line for line in diff)
+        assert any("313523351" in line for line in diff)
+
+        target["description_md"] = target["description_md"].replace("/events/other/", "/Events/other/")
+        assert sync_luma._luma_event_changes(event, target) == ["Description: content differs (see readable diff)"]
+
+        target["description_md"] = sync_luma._create_payload(event)["description_md"].replace("Red Hat", "red Hat")
+        assert sync_luma._luma_event_changes(event, target) == ["Description: content differs (see readable diff)"]
+
+    def test_second_plan_is_noop_after_luma_normalizes_description_markdown(self, monkeypatch):
+        from tools.events import sync_luma
+
+        topic_id = 45418
+        raw_response = (
+            "MeetupBot | 2026-03-03 17:27:21 UTC | #1\n\n"
+            '[event start="2026-03-26T19:00:00-04:00" end="2026-03-26T21:00:00-04:00" '
+            'timezone="America/New_York"]\n[/event]\n\n'
+            "[RSVP via Pretix](https://rsvp.ansible.com/ansible-meetups/atlanta-mar-2026/)\n\n"
+            "## AIOps AAP MCP Server capabilities\n\n"
+            "[Atlanta Red Hat User Group (RHUG)](RHUG) is hosting this event.\n\n"
+            "Register on [Meetup](https://www.meetup.com/ansible-atlanta/events/313523351/).\n\n"
+            "**Venue:** HOBNOB Neighborhood Tavern, 1221 Ashford Crossing, Atlanta, us\n\n"
+            "<!-- luma-sync:start -->\n\n"
+            "Also listed on Luma: [View the event](https://luma.com/ansible-baq6)\n\n"
+            "<!-- luma-sync:end -->\n"
+        )
+        topic = {
+            "id": topic_id,
+            "title": "Ansible-Atlanta: AIOps AAP MCP Server capabilities [2026-03-26]",
+            "tags": ["meetup"],
+            "post_stream": {"posts": [{"id": 138155, "post_number": 1, "can_edit": True}]},
+        }
+        event = sync_luma._topic_event(topic, topic, sync_luma._opening_post_raw(raw_response))
+        assert event is not None
+        event.forum_is_public = True
+        luma_details = sync_luma._create_payload(event)
+        luma_details["api_id"] = "evt-AIzYD1NpkIPijFE"
+        luma_details["slug"] = "ansible-baq6"
+        luma_details["description_md"] = (
+            luma_details["description_md"]
+            .replace("## AIOps AAP MCP Server capabilities", "AIOps AAP MCP Server capabilities")
+            .replace("[Atlanta Red Hat User Group (RHUG)](RHUG)", "Atlanta Red Hat User Group (RHUG)")
+        )
+        monkeypatch.setattr(sync_luma, "safe_discourse_text_req", Mock(return_value=raw_response))
+        monkeypatch.setattr(sync_luma, "list_luma_events", Mock(return_value=[luma_details]))
+        monkeypatch.setattr(sync_luma, "_luma_event_details", Mock(return_value=luma_details))
+
+        candidates = sync_luma.build_candidates(
+            now=sync_luma.datetime(2026, 12, 3, tzinfo=sync_luma.UTC),
+            selected_topic_ids={topic_id},
+            selected_topics={topic_id: topic},
+        )
+
+        assert len(candidates) == 1
+        assert candidates[0].action == "no-op"
+        assert candidates[0].reason == "Luma event already matches"
+
+
+class TestSharedApiHelpers:
+    def test_safe_discourse_url_accepts_same_origin_and_rejects_other_origins(self):
+        from tools.common import ansible_events_lib
+
+        assert (
+            ansible_events_lib.safe_discourse_url("/c/events/8?page=2") == "https://forum.ansible.com/c/events/8?page=2"
+        )
+        assert (
+            ansible_events_lib.safe_discourse_url(
+                "/c/events/8?page=2", base_url="https://forum.ansible.com/c/events/8.json"
+            )
+            == "https://forum.ansible.com/c/events/8?page=2"
+        )
+        for unsafe_url in (
+            "https://attacker.example/steal",
+            "//attacker.example/steal",
+            "https://user@forum.ansible.com/c/events/8",
+            "https://forum.ansible.com:444/c/events/8",
+        ):
+            with pytest.raises(ansible_events_lib.ApiError, match="outside the configured Forum origin"):
+                ansible_events_lib.safe_discourse_url(unsafe_url)
+
+    def test_discourse_categories_can_be_limited_to_a_root(self, monkeypatch):
+        from tools.common import ansible_events_lib
+
+        responses = iter(
+            [
+                {
+                    "category_list": {
+                        "categories": [
+                            {
+                                "id": 8,
+                                "parent_category_id": None,
+                                "subcategory_list": [
+                                    {
+                                        "id": 9,
+                                        "parent_category_id": 8,
+                                        "subcategory_list": [{"id": 10, "parent_category_id": 9}],
+                                    }
+                                ],
+                            },
+                            {"id": 11, "parent_category_id": None},
+                        ]
+                    }
+                },
+                {"category_list": {"categories": []}},
+            ]
+        )
+        monkeypatch.setattr(ansible_events_lib, "discourse_req", lambda *args, **kwargs: next(responses))
+
+        assert [row["id"] for row in ansible_events_lib.discourse_categories(root_id=8)] == [8, 9, 10]
+
+    def test_discourse_request_can_suppress_response_body_and_cause(self, monkeypatch):
+        from tools.common import ansible_events_lib
+
+        response = Mock(status_code=403, text="private response body")
+        monkeypatch.setattr(ansible_events_lib.DISCOURSE_CLIENT, "request", Mock(return_value=response))
+
+        with pytest.raises(ansible_events_lib.ApiError) as error:
+            ansible_events_lib.discourse_req("GET", "categories.json", include_response_body=False)
+
+        assert "403" in str(error.value)
+        assert "private response body" not in str(error.value)
+        assert error.value.__cause__ is None
+
+    def test_discourse_request_returns_plain_text_when_requested(self, monkeypatch):
+        from tools.common import ansible_events_lib
+
+        response = Mock(status_code=200, text="MeetupBot | 2026-03-03 17:27:21 UTC | #1\n\n[event]")
+        request = Mock(return_value=response)
+        monkeypatch.setattr(ansible_events_lib.DISCOURSE_CLIENT, "request", request)
+
+        result = ansible_events_lib.discourse_req("GET", "/raw/45418", response_format="text")
+
+        assert result == response.text
+        request.assert_called_once()
+
+
+class TestLumaApiBehavior:
+    @pytest.fixture(autouse=True)
+    def public_forum_topic_by_default(self, monkeypatch):
+        from tools.events import sync_luma
+
+        monkeypatch.setattr(sync_luma, "discourse_topic_is_public", lambda _topic_id: True)
+
+    def test_connection_retries_are_owned_by_luma_request(self, monkeypatch):
+        from tools.events import sync_luma
+        from tools.common import ansible_events_lib
+
+        monkeypatch.setattr(ansible_events_lib, "LUMA_MIN_REQUEST_INTERVAL_SECONDS", 0)
+        sleep = Mock()
+        monkeypatch.setattr(ansible_events_lib.time, "sleep", sleep)
+        request = Mock(
+            side_effect=[
+                ansible_events_lib.requests.ConnectionError("disconnected"),
+                Mock(status_code=200, headers={}, content=b'{"ok":true}', json=lambda: {"ok": True}),
+            ]
+        )
+        monkeypatch.setattr(sync_luma.LUMA_CLIENT.session, "request", request)
+
+        assert sync_luma.luma_req("GET", "/v1/test") == {"ok": True}
+        assert request.call_count == 2
+        sleep.assert_called_once_with(1.0)
+
+    def test_rate_limit_retries_honor_retry_after(self, monkeypatch):
+        from tools.events import sync_luma
+        from tools.common import ansible_events_lib
+
+        monkeypatch.setattr(ansible_events_lib, "LUMA_MIN_REQUEST_INTERVAL_SECONDS", 0)
+        sleep = Mock()
+        monkeypatch.setattr(ansible_events_lib.time, "sleep", sleep)
+        request = Mock(
+            side_effect=[
+                Mock(status_code=429, headers={"Retry-After": "2"}, content=b'{"error":"limited"}'),
+                Mock(status_code=200, headers={}, content=b'{"ok":true}', json=lambda: {"ok": True}),
+            ]
+        )
+        monkeypatch.setattr(sync_luma.LUMA_CLIENT.session, "request", request)
+
+        assert sync_luma.luma_req("GET", "/v1/test") == {"ok": True}
+
+        assert request.call_count == 2
+        sleep.assert_called_once_with(60.0)
+
+    def test_rate_limited_luma_write_is_not_retried(self, monkeypatch):
+        from tools.common import ansible_events_lib
+
+        monkeypatch.setattr(ansible_events_lib, "LUMA_MIN_REQUEST_INTERVAL_SECONDS", 0)
+        sleep = Mock()
+        monkeypatch.setattr(ansible_events_lib.time, "sleep", sleep)
+        client = ansible_events_lib.LumaApiClient("safe-test-key")
+        response = Mock(status_code=429, headers={"Retry-After": "1"}, content=b'{"error":"limited"}')
+        request = Mock(return_value=response)
+        monkeypatch.setattr(client.session, "request", request)
+
+        assert client.request("POST", "/v1/events/create") is response
+        request.assert_called_once()
+        sleep.assert_not_called()
+
+    def test_failed_luma_write_is_not_retried_on_server_error(self, monkeypatch):
+        from tools.events import sync_luma
+
+        request = Mock(return_value=Mock(status_code=503, content=b'{"error":"unavailable"}'))
+        monkeypatch.setattr(sync_luma.LUMA_CLIENT, "request", request)
+
+        with pytest.raises(sync_luma.ApiError, match="HTTP 503"):
+            sync_luma.luma_req("POST", "/v1/events/update", payload={"event_id": "evt-1"})
+
+        request.assert_called_once()
+
+    def test_luma_inventory_pagination_preserves_outer_event_metadata(self, monkeypatch):
+        from tools.events import sync_luma
+
+        request = Mock(
+            side_effect=[
+                {
+                    "entries": [
+                        {
+                            "slug": "atlanta-event",
+                            "url": "https://luma.com/atlanta-event",
+                            "event": {"api_id": "evt-123", "name": "Atlanta event"},
+                        }
+                    ],
+                    "next_cursor": "cursor-2",
+                },
+                {"entries": [{"event": {"api_id": "evt-456", "name": "Second event"}}], "has_more": False},
+            ]
+        )
+        monkeypatch.setattr(sync_luma, "luma_req", request)
+
+        events = sync_luma.list_luma_events()
+
+        assert events == [
+            {
+                "slug": "atlanta-event",
+                "url": "https://luma.com/atlanta-event",
+                "api_id": "evt-123",
+                "name": "Atlanta event",
+            },
+            {"api_id": "evt-456", "name": "Second event"},
+        ]
+        assert request.call_args_list[1].kwargs["params"]["pagination_cursor"] == "cursor-2"
+
+    def test_luma_inventory_rejects_repeated_cursor(self, monkeypatch):
+        from tools.events import sync_luma
+
+        request = Mock(
+            side_effect=[
+                {"entries": [], "next_cursor": "cursor-2"},
+                {"entries": [], "next_cursor": "cursor-2"},
+            ]
+        )
+        monkeypatch.setattr(sync_luma, "luma_req", request)
+
+        with pytest.raises(sync_luma.ApiError, match="repeated cursor"):
+            sync_luma.list_luma_events()
+
+        assert request.call_count == 2
+
+    def test_forum_category_listing_follows_same_origin_pagination(self, monkeypatch):
+        from tools.events import sync_luma
+
+        request = Mock(
+            side_effect=[
+                {
+                    "topic_list": {
+                        "topics": [{"id": 1}],
+                        "topic_count": 2,
+                        "more_topics_url": "https://forum.ansible.com/c/events/8?page=2",
+                    }
+                },
+                {"topic_list": {"topics": [{"id": 2}], "topic_count": 2, "more_topics_url": None}},
+            ]
+        )
+        monkeypatch.setattr(sync_luma, "safe_discourse_req", request)
+
+        topics = sync_luma.list_forum_topics()
+
+        assert [topic["id"] for topic in topics] == [1, 2]
+        assert [call.args[1] for call in request.call_args_list] == ["/c/events/8.json", "/c/events/8?page=2"]
+
+    def test_forum_category_listing_rejects_overlapping_pages(self, monkeypatch):
+        from tools.events import sync_luma
+
+        request = Mock(
+            side_effect=[
+                {"topic_list": {"topics": [{"id": 1}], "topic_count": 2, "more_topics_url": "/c/events/8?page=2"}},
+                {"topic_list": {"topics": [{"id": 1}], "topic_count": 2, "more_topics_url": None}},
+            ]
+        )
+        monkeypatch.setattr(sync_luma, "safe_discourse_req", request)
+
+        with pytest.raises(sync_luma.ApiError, match="pages overlap"):
+            sync_luma.list_forum_topics()
+
+    def test_forum_category_listing_rejects_changing_topic_count(self, monkeypatch):
+        from tools.events import sync_luma
+
+        request = Mock(
+            side_effect=[
+                {"topic_list": {"topics": [{"id": 1}], "topic_count": 2, "more_topics_url": "/c/events/8?page=2"}},
+                {"topic_list": {"topics": [{"id": 2}], "topic_count": 3, "more_topics_url": None}},
+            ]
+        )
+        monkeypatch.setattr(sync_luma, "safe_discourse_req", request)
+
+        with pytest.raises(sync_luma.ApiError, match="topic count changed"):
+            sync_luma.list_forum_topics()
+
+    def test_forum_category_listing_rejects_external_pagination_url(self):
+        from tools.events import sync_luma
+
+        with pytest.raises(sync_luma.ApiError, match="outside the configured Forum origin"):
+            sync_luma._safe_forum_endpoint("https://attacker.example/steal?token=1")
+
+    def test_forum_category_listing_stops_at_page_limit(self, monkeypatch):
+        from tools.events import sync_luma
+
+        monkeypatch.setattr(sync_luma, "DISCOURSE_MAX_PAGES", 2)
+        request = Mock(
+            side_effect=[
+                {"topic_list": {"topics": [], "more_topics_url": "/c/events/8?page=2"}},
+                {"topic_list": {"topics": [], "more_topics_url": "/c/events/8?page=3"}},
+            ]
+        )
+        monkeypatch.setattr(sync_luma, "safe_discourse_req", request)
+
+        with pytest.raises(sync_luma.ApiError, match="exceeded the safety limit of 2 pages"):
+            sync_luma.list_forum_topics()
+
+        assert request.call_count == 2
+
+    def test_apply_with_no_eligible_actions_does_not_prompt(self, monkeypatch, capsys):
+        from tools.events import sync_luma
+
+        selected_topic_id = 123
+        candidate = sync_luma.ForumEvent(
+            topic_id=selected_topic_id,
+            post_id=456,
+            title="Recurring meetup",
+            event_type="recurring",
+            url=f"{sync_luma.DISCOURSE_URL}/t/recurring-meetup/{selected_topic_id}",
+            raw="Recurring",
+            start_at=None,
+            end_at=None,
+            timezone=None,
+            location=None,
+            recurring=True,
+            can_edit=True,
+            action="skip",
+            reason="recurring during test phase",
+        )
+        monkeypatch.setattr("sys.argv", ["sync_luma", "--apply", "--select", str(selected_topic_id)])
+        monkeypatch.setattr(sync_luma, "run_preflight", Mock(return_value={selected_topic_id: {}}))
+        monkeypatch.setattr(sync_luma, "build_candidates", Mock(return_value=[candidate]))
+        monkeypatch.setattr(
+            sync_luma,
+            "_confirm_apply",
+            Mock(side_effect=AssertionError("no apply prompt should appear when there are no actions")),
+        )
+
+        sync_luma.main()
+
+        assert "No eligible actions. No changes made." in capsys.readouterr().out
+
+    def test_preflight_lists_events_parent_once_for_its_descendants(self, monkeypatch):
+        from tools.events import sync_luma
+
+        monkeypatch.setattr(sync_luma, "DISCOURSE_API_KEY", "forum-key")
+        monkeypatch.setattr(sync_luma, "LUMA_API_KEY", "luma-key")
+        forum_topics = Mock(return_value=[{"id": 123}])
+        monkeypatch.setattr(sync_luma, "list_forum_topics", forum_topics)
+        luma_request = Mock(side_effect=[{"calendar_id": "cal-ansible"}, {"calendar_id": "cal-ansible"}])
+        monkeypatch.setattr(
+            sync_luma,
+            "luma_req",
+            luma_request,
+        )
+        monkeypatch.setattr(sync_luma, "list_luma_events", Mock(return_value=[]))
+
+        sync_luma.run_preflight(require_forum_edit=False)
+
+        forum_topics.assert_called_once_with()
+        assert luma_request.call_args_list[1].kwargs["params"] == {"slug": sync_luma.LUMA_CALENDAR_URL}
+
+    def test_selected_preflight_checks_topic_category_without_listing_category_topics(self, monkeypatch):
+        from tools.events import sync_luma
+
+        topic_id = 46470
+        topic = {
+            "id": topic_id,
+            "category_id": 23,
+            "post_stream": {"posts": [{"id": 900, "post_number": 1, "can_edit": True}]},
+        }
+        monkeypatch.setattr(sync_luma, "DISCOURSE_API_KEY", "forum-key")
+        monkeypatch.setattr(sync_luma, "LUMA_API_KEY", "luma-key")
+        categories = Mock(return_value=[{"id": 8}, {"id": 23}])
+        monkeypatch.setattr(sync_luma, "discourse_categories", categories)
+        forum_topics = Mock(side_effect=AssertionError("selected preflight must not list category topics"))
+        monkeypatch.setattr(sync_luma, "list_forum_topics", forum_topics)
+        forum_topic = Mock(return_value=topic)
+        monkeypatch.setattr(sync_luma, "safe_discourse_req", forum_topic)
+        monkeypatch.setattr(
+            sync_luma,
+            "luma_req",
+            Mock(side_effect=[{"calendar_id": "cal-ansible"}, {"calendar_id": "cal-ansible"}]),
+        )
+        monkeypatch.setattr(sync_luma, "list_luma_events", Mock(return_value=[]))
+
+        result = sync_luma.run_preflight(selected_topic_ids={topic_id})
+
+        assert result == {topic_id: topic}
+        categories.assert_called_once_with(root_id=8, include_response_body=False)
+        forum_topic.assert_called_once_with("GET", f"/t/{topic_id}.json")
+        forum_topics.assert_not_called()
+
+    def test_selected_preflight_rejects_topic_outside_events_tree(self, monkeypatch):
+        from tools.events import sync_luma
+
+        topic_id = 46470
+        monkeypatch.setattr(sync_luma, "DISCOURSE_API_KEY", "forum-key")
+        monkeypatch.setattr(sync_luma, "LUMA_API_KEY", "luma-key")
+        monkeypatch.setattr(sync_luma, "discourse_categories", Mock(return_value=[{"id": 8}, {"id": 23}]))
+        monkeypatch.setattr(
+            sync_luma,
+            "safe_discourse_req",
+            Mock(return_value={"id": topic_id, "category_id": 99}),
+        )
+        luma_request = Mock()
+        monkeypatch.setattr(sync_luma, "luma_req", luma_request)
+
+        with pytest.raises(sync_luma.ApiError, match="not in Events category 8"):
+            sync_luma.run_preflight(selected_topic_ids={topic_id})
+
+        luma_request.assert_not_called()
+
+    def test_forum_first_preflight_accepts_topic_in_any_category(self, monkeypatch):
+        from tools.events import sync_luma
+
+        topic_id = 47016
+        topic = {
+            "id": topic_id,
+            "category_id": 99,
+            "post_stream": {"posts": [{"id": 900, "post_number": 1, "can_edit": True}]},
+        }
+        monkeypatch.setattr(sync_luma, "DISCOURSE_API_KEY", "forum-key")
+        monkeypatch.setattr(sync_luma, "LUMA_API_KEY", "luma-key")
+        categories = Mock(side_effect=AssertionError("Forum-first drafts can use any category"))
+        monkeypatch.setattr(sync_luma, "discourse_categories", categories)
+        monkeypatch.setattr(sync_luma, "safe_discourse_req", Mock(return_value=topic))
+        monkeypatch.setattr(
+            sync_luma,
+            "luma_req",
+            Mock(side_effect=[{"calendar_id": "cal-ansible"}, {"calendar_id": "cal-ansible"}]),
+        )
+        monkeypatch.setattr(sync_luma, "list_luma_events", Mock(return_value=[]))
+
+        result = sync_luma.run_preflight(
+            selected_topic_ids={topic_id},
+            require_events_category=False,
+        )
+
+        assert result == {topic_id: topic}
+        categories.assert_not_called()
+
+    def test_forum_first_preflight_classifies_events_membership_without_rejecting_other_category(self, monkeypatch):
+        from tools.events import sync_luma
+
+        topic_id = 47016
+        topic = {
+            "id": topic_id,
+            "category_id": 14,
+            "post_stream": {"posts": [{"id": 900, "post_number": 1, "can_edit": True}]},
+        }
+        monkeypatch.setattr(sync_luma, "DISCOURSE_API_KEY", "forum-key")
+        monkeypatch.setattr(sync_luma, "LUMA_API_KEY", "luma-key")
+        monkeypatch.setattr(sync_luma, "discourse_categories", Mock(return_value=[{"id": 8}, {"id": 23}]))
+        monkeypatch.setattr(sync_luma, "safe_discourse_req", Mock(return_value=topic))
+        monkeypatch.setattr(
+            sync_luma,
+            "luma_req",
+            Mock(side_effect=[{"calendar_id": "cal-ansible"}, {"calendar_id": "cal-ansible"}]),
+        )
+        monkeypatch.setattr(sync_luma, "list_luma_events", Mock(return_value=[]))
+
+        result = sync_luma.run_preflight(
+            selected_topic_ids={topic_id},
+            require_events_category=False,
+            classify_events_category=True,
+        )
+
+        assert result[topic_id]["category_id"] == 14
+        assert result[topic_id]["_in_events_category"] is False
+
+    def test_selected_plan_uses_preflight_topic_without_category_crawl(self, monkeypatch):
+        from tools.events import sync_luma
+
+        topic_id = 46470
+        now = sync_luma.datetime(2026, 12, 2, tzinfo=sync_luma.UTC)
+        candidate = sync_luma.ForumEvent(
+            topic_id=topic_id,
+            post_id=900,
+            title="Selected event",
+            event_type="meetup",
+            url=f"{sync_luma.DISCOURSE_URL}/t/selected-event/{topic_id}",
+            raw="Event details",
+            start_at=now - sync_luma.timedelta(days=41),
+            end_at=None,
+            timezone="Etc/UTC",
+            location=None,
+            recurring=False,
+            can_edit=True,
+            pretix_url="https://rsvp.ansible.com/ansible-meetups/test-oct-2026/",
+        )
+        monkeypatch.setattr(
+            sync_luma,
+            "list_forum_topics",
+            Mock(side_effect=AssertionError("selected plan must not crawl category topics")),
+        )
+        monkeypatch.setattr(sync_luma, "safe_discourse_text_req", Mock(return_value="Event details"))
+        monkeypatch.setattr(sync_luma, "list_luma_events", Mock(return_value=[]))
+        monkeypatch.setattr(sync_luma, "_topic_event", Mock(return_value=candidate))
+
+        result = sync_luma.build_candidates(
+            now=now,
+            selected_topic_ids={topic_id},
+            selected_topics={topic_id: {"id": topic_id, "title": "Selected event"}},
+        )
+
+        assert result == [candidate]
+        assert candidate.action == "create"
+        assert candidate.outside_window is False
+
+    def test_selected_old_event_with_missing_metadata_skips_without_age_prompt(self, monkeypatch):
+        from tools.events import sync_luma
+
+        topic_id = 46470
+        now = sync_luma.datetime(2026, 12, 2, tzinfo=sync_luma.UTC)
+        candidate = sync_luma.ForumEvent(
+            topic_id=topic_id,
+            post_id=900,
+            title="Selected event [2026-10-22]",
+            event_type="other",
+            url=f"{sync_luma.DISCOURSE_URL}/t/selected-event/{topic_id}",
+            raw="Event details",
+            start_at=None,
+            end_at=None,
+            timezone=None,
+            location=None,
+            recurring=False,
+            can_edit=True,
+        )
+        monkeypatch.setattr(sync_luma, "safe_discourse_text_req", Mock(return_value="Event details"))
+        monkeypatch.setattr(sync_luma, "list_luma_events", Mock(return_value=[]))
+        monkeypatch.setattr(sync_luma, "_topic_event", Mock(return_value=candidate))
+        monkeypatch.setattr(
+            "builtins.input",
+            Mock(side_effect=AssertionError("selected topics must not prompt about age")),
+        )
+
+        result = sync_luma.build_candidates(
+            now=now,
+            selected_topic_ids={topic_id},
+            selected_topics={topic_id: {"id": topic_id, "title": candidate.title}},
+        )
+        age_overrides = sync_luma._confirm_old_selection(result, {topic_id})
+
+        assert result == [candidate]
+        assert candidate.action == "skip"
+        assert candidate.reason == "missing start date/time or timezone"
+        assert candidate.outside_window is False
+        assert age_overrides == set()
 
 
 class TestCitiesRegistry:
@@ -394,11 +1699,14 @@ class TestDiscourseReqUrlBuilding:
 
 class TestPreFlightChecks:
     @patch.dict("os.environ", {"PRETIX_API_TOKEN": "test", "DISCOURSE_API_KEY": "test"})
-    def test_passes_with_both_vars(self) -> None:
+    def test_passes_with_both_vars_and_checks_pretix_read_access(self, monkeypatch) -> None:
         from tools.common import ansible_events_lib
 
         importlib.reload(ansible_events_lib)
+        pretix_request = Mock(return_value={"results": []})
+        monkeypatch.setattr(ansible_events_lib, "pretix_req", pretix_request)
         ansible_events_lib.pre_flight_checks()
+        pretix_request.assert_called_once_with("GET", "events")
 
     @patch.dict("os.environ", {"PRETIX_API_TOKEN": "test"}, clear=True)
     def test_exits_without_discourse_key(self) -> None:
@@ -409,11 +1717,26 @@ class TestPreFlightChecks:
             ansible_events_lib.pre_flight_checks()
 
     @patch.dict("os.environ", {"PRETIX_API_TOKEN": "test"}, clear=True)
-    def test_passes_without_discourse_key_when_not_required(self) -> None:
+    def test_passes_without_discourse_key_when_not_required(self, monkeypatch) -> None:
         from tools.common import ansible_events_lib
 
         importlib.reload(ansible_events_lib)
+        monkeypatch.setattr(ansible_events_lib, "pretix_req", Mock(return_value={"results": []}))
         ansible_events_lib.pre_flight_checks(require_discourse=False)
+
+    @patch.dict("os.environ", {"PRETIX_API_TOKEN": "test", "DISCOURSE_API_KEY": "test"})
+    def test_fails_early_when_pretix_rejects_token(self, monkeypatch) -> None:
+        from tools.common import ansible_events_lib
+
+        importlib.reload(ansible_events_lib)
+        monkeypatch.setattr(
+            ansible_events_lib,
+            "pretix_req",
+            Mock(side_effect=ansible_events_lib.ApiError('Pretix GET events failed: 401 {"detail":"Invalid token."}')),
+        )
+
+        with pytest.raises(ansible_events_lib.ApiError, match="PRETIX_API_TOKEN is valid"):
+            ansible_events_lib.pre_flight_checks()
 
     @patch.dict("os.environ", {"DISCOURSE_API_KEY": "test"}, clear=True)
     def test_passes_without_pretix_credentials_when_not_required(self) -> None:
@@ -449,7 +1772,7 @@ class TestCityInfoDerivedProperties:
         assert city.team_name == f"{ORGANISER_TEAM_PREFIX} - Valencia"
 
 
-class TestPretixApiContract:
+class TestSharedApiContracts:
     def test_api_client_applies_base_url_headers_timeout_and_no_redirects(self, monkeypatch):
         from tools.common import ansible_events_lib
 
@@ -500,8 +1823,8 @@ class TestPretixApiContract:
         with pytest.raises(ansible_events_lib.requests.ConnectionError):
             client.request("GET", "users")
 
-        assert request.call_count == ansible_events_lib.API_CONNECTION_MAX_RETRIES + 1
-        assert sleep.call_count == ansible_events_lib.API_CONNECTION_MAX_RETRIES
+        assert request.call_count == ansible_events_lib.MAX_API_RETRIES + 1
+        assert sleep.call_count == ansible_events_lib.MAX_API_RETRIES
 
     def test_api_client_does_not_retry_mutating_requests(self, monkeypatch):
         from tools.common import ansible_events_lib
@@ -567,70 +1890,58 @@ class TestPretixApiContract:
         with pytest.raises(ansible_events_lib.ApiError, match="failed after rate-limit retries"):
             ansible_events_lib.discourse_req("GET", "c/43/show.json")
 
-        assert request.call_count == ansible_events_lib.DISCOURSE_429_MAX_RETRIES + 1
-        assert sleep.call_count == ansible_events_lib.DISCOURSE_429_MAX_RETRIES
+        assert request.call_count == ansible_events_lib.MAX_API_RETRIES + 1
+        assert sleep.call_count == ansible_events_lib.MAX_API_RETRIES
 
-    def test_city_category_lookup_requests_nested_categories(self, monkeypatch):
+    def test_discourse_get_follows_same_origin_redirect(self, monkeypatch):
         from tools.common import ansible_events_lib
 
-        requests = []
-        responses = iter(
-            [
-                {
-                    "category_list": {
-                        "categories": [
-                            {
-                                "id": 8,
-                                "name": "Events",
-                                "subcategory_list": [
-                                    {"id": 11, "name": "London", "parent_category_id": 8},
-                                ],
-                            }
-                        ]
-                    }
-                },
-                {"category_list": {"categories": []}},
-            ]
-        )
+        redirect = Mock(status_code=301, headers={"Location": "/c/events/23.json"})
+        success = Mock(status_code=200, text='{"topic_list":{}}')
+        success.json.return_value = {"topic_list": {}}
+        request = Mock(side_effect=[redirect, success])
+        monkeypatch.setattr(ansible_events_lib.requests.Session, "request", request)
 
-        def request(method, endpoint):
-            requests.append((method, endpoint))
-            return next(responses)
+        assert ansible_events_lib.discourse_req("GET", "/c/cfp/23.json") == {"topic_list": {}}
 
-        monkeypatch.setattr(ansible_events_lib, "discourse_req", request)
+        assert request.call_count == 2
+        assert request.call_args_list[1].args == ("GET", "https://forum.ansible.com/c/events/23.json")
 
-        assert ansible_events_lib.discourse_city_category_id("London") == 11
-        assert requests == [
-            ("GET", "categories.json?include_subcategories=true"),
-            ("GET", "categories.json?include_subcategories=true&page=2"),
-        ]
-
-    def test_category_lookup_requires_unique_events_subcategory(self, monkeypatch):
+    def test_discourse_get_rejects_cross_origin_redirect(self, monkeypatch):
         from tools.common import ansible_events_lib
 
-        responses = iter(
-            [
-                {
-                    "category_list": {
-                        "categories": [
-                            {
-                                "id": 8,
-                                "name": "Events",
-                                "subcategory_list": [
-                                    {"id": 11, "name": "London", "parent_category_id": 8},
-                                    {"id": 12, "name": "London", "parent_category_id": 8},
-                                ],
-                            }
-                        ]
-                    }
-                },
-                {"category_list": {"categories": []}},
-            ]
-        )
-        monkeypatch.setattr(ansible_events_lib, "discourse_req", lambda *_args: next(responses))
+        redirect = Mock(status_code=301, headers={"Location": "https://attacker.example/c/events/23.json"})
+        request = Mock(return_value=redirect)
+        monkeypatch.setattr(ansible_events_lib.requests.Session, "request", request)
 
-        with pytest.raises(ansible_events_lib.ApiError, match="found 2"):
-            ansible_events_lib.discourse_city_category_id("London")
+        with pytest.raises(ansible_events_lib.ApiError, match="outside the configured Forum origin"):
+            ansible_events_lib.discourse_req("GET", "/c/cfp/23.json", include_response_body=False)
+
+        request.assert_called_once()
+
+    def test_discourse_get_bounds_same_origin_redirects(self, monkeypatch):
+        from tools.common import ansible_events_lib
+
+        redirect = Mock(status_code=301, headers={"Location": "/c/events/8.json"})
+        request = Mock(return_value=redirect)
+        monkeypatch.setattr(ansible_events_lib.requests.Session, "request", request)
+
+        with pytest.raises(ansible_events_lib.ApiError, match="exceeded the safe redirect limit"):
+            ansible_events_lib.discourse_req("GET", "/c/events.json")
+
+        assert request.call_count == ansible_events_lib.DISCOURSE_MAX_REDIRECTS + 1
+
+    def test_discourse_post_does_not_follow_redirect(self, monkeypatch):
+        from tools.common import ansible_events_lib
+
+        redirect = Mock(status_code=301, text="redirect", headers={"Location": "/posts/23.json"})
+        request = Mock(return_value=redirect)
+        monkeypatch.setattr(ansible_events_lib.requests.Session, "request", request)
+
+        with pytest.raises(ansible_events_lib.ApiError, match="failed: 301"):
+            ansible_events_lib.discourse_req("POST", "/posts.json", {"raw": "topic"})
+
+        request.assert_called_once()
 
     def test_check_event_exists_uses_visible_event_inventory(self, monkeypatch):
         from tools.common import ansible_events_lib
@@ -704,6 +2015,67 @@ class TestPretixApiContract:
         assert [event["slug"] for event in result] == ["london-oct-2026", "barcelona-nov-2026"]
         assert next_request.call_args.args[1] == ("https://tickets.example/api/v1/organizers/meetups/events/?page=2")
         assert ansible_events_lib.PRETIX_CLIENT.session.headers["Authorization"] == "Token secret-token"
+
+    def test_pagination_upgrades_same_host_http_next_link_to_configured_https(self, monkeypatch):
+        from tools.common import ansible_events_lib
+
+        monkeypatch.setattr(ansible_events_lib, "PRETIX_URL", "https://tickets.example")
+        monkeypatch.setattr(ansible_events_lib, "ORGANIZER_SLUG", "meetups")
+        monkeypatch.setattr(
+            ansible_events_lib,
+            "pretix_req",
+            lambda *_args: {
+                "results": [{"slug": "london-oct-2026"}],
+                "next": "http://tickets.example/api/v1/organizers/meetups/events/?page=2",
+            },
+        )
+        response = MockResponse(200, {"results": [{"slug": "barcelona-nov-2026"}], "next": None})
+        next_request = Mock(return_value=response)
+        monkeypatch.setattr(ansible_events_lib.requests.Session, "request", next_request)
+
+        ansible_events_lib.pretix_list_all("events")
+
+        assert next_request.call_args.args[1] == "https://tickets.example/api/v1/organizers/meetups/events/?page=2"
+
+    def test_pretix_get_retries_rate_limit_and_honors_retry_after(self, monkeypatch):
+        from tools.common import ansible_events_lib
+
+        limited = Mock(status_code=429, headers={"Retry-After": "2"})
+        success = Mock(status_code=200, headers={})
+        request = Mock(side_effect=[limited, success])
+        sleep = Mock()
+        monkeypatch.setattr(ansible_events_lib.PRETIX_CLIENT, "request", request)
+        monkeypatch.setattr(ansible_events_lib.time, "sleep", sleep)
+
+        assert ansible_events_lib._pretix_request("GET", "events").status_code == 200
+        assert request.call_count == 2
+        sleep.assert_called_once_with(2.0)
+
+    def test_pretix_pagination_has_a_maximum_page_count(self, monkeypatch):
+        from tools.common import ansible_events_lib
+
+        monkeypatch.setattr(ansible_events_lib, "PRETIX_URL", "https://tickets.example")
+        monkeypatch.setattr(ansible_events_lib, "ORGANIZER_SLUG", "meetups")
+        monkeypatch.setattr(ansible_events_lib, "PRETIX_MAX_PAGES", 2)
+        monkeypatch.setattr(
+            ansible_events_lib,
+            "pretix_req",
+            lambda *_args: {
+                "results": [{"slug": "london-oct-2026"}],
+                "next": "/api/v1/organizers/meetups/events/?page=2",
+            },
+        )
+        next_request = Mock(
+            return_value=MockResponse(
+                200,
+                {"results": [{"slug": "barcelona-nov-2026"}], "next": "/api/v1/organizers/meetups/events/?page=3"},
+            )
+        )
+        monkeypatch.setattr(ansible_events_lib, "_pretix_request", next_request)
+
+        with pytest.raises(ansible_events_lib.ApiError, match="safety limit of 2 pages"):
+            ansible_events_lib.pretix_list_all("events")
+        next_request.assert_called_once()
 
 
 class MockResponse:
@@ -1055,7 +2427,7 @@ class TestProvisioningPermissions:
     def test_template_settings_patch_only_differences(self, monkeypatch):
         from tools.environment import provision_environment
 
-        settings = {"name_scheme": "full", "attendee_names_asked": False}
+        settings = {"invoice_address_asked": True, "attendee_names_required": False}
         requests = []
 
         def request(method, endpoint, payload=None):
@@ -1067,104 +2439,36 @@ class TestProvisioningPermissions:
         monkeypatch.setattr(provision_environment, "pretix_req", request)
         provision_environment.reconcile_pretix_event_settings(
             "template",
-            {"name_scheme": "full", "attendee_names_asked": True},
+            {"invoice_address_asked": False, "attendee_names_required": True},
         )
 
         assert requests == [
             ("GET", "events/template/settings", None),
-            ("PATCH", "events/template/settings", {"attendee_names_asked": True}),
+            (
+                "PATCH",
+                "events/template/settings",
+                {"invoice_address_asked": False, "attendee_names_required": True},
+            ),
         ]
 
     def test_template_settings_noop_does_not_patch(self, monkeypatch):
         from tools.environment import provision_environment
 
         requests = []
-        settings = {"name_scheme": "full"}
+        settings = {"invoice_address_asked": False, "attendee_names_required": True}
 
         def request(method, endpoint, payload=None):
             requests.append((method, endpoint, payload))
-            return settings.copy()
-
-        monkeypatch.setattr(provision_environment, "pretix_req", request)
-        provision_environment.reconcile_pretix_event_settings("template", {"name_scheme": "full"})
-
-        assert requests == [
-            ("GET", "events/template/settings", None),
-        ]
-
-    def test_template_name_scheme_is_patched_before_settings_read(self, monkeypatch):
-        from tools.environment import provision_environment
-
-        settings = {"name_scheme": "given_family", "attendee_names_asked": True}
-        requests = []
-
-        def request(method, endpoint, payload=None):
-            requests.append((method, endpoint, payload))
-            if method == "PATCH":
-                settings.update(payload)
             return settings.copy()
 
         monkeypatch.setattr(provision_environment, "pretix_req", request)
         provision_environment.reconcile_pretix_event_settings(
-            "template",
-            {"name_scheme": "full", "attendee_names_asked": True},
-            ("name_scheme",),
+            "template", {"invoice_address_asked": False, "attendee_names_required": True}
         )
 
         assert requests == [
-            ("PATCH", "events/template/settings", {"name_scheme": "full"}),
             ("GET", "events/template/settings", None),
         ]
-
-    def test_template_name_scheme_redundant_patch_uses_readback(self, monkeypatch):
-        from tools.common.ansible_events_lib import ApiError
-        from tools.environment import provision_environment
-
-        requests = []
-        settings = {"name_scheme": "full", "attendee_names_asked": True}
-
-        def request(method, endpoint, payload=None):
-            requests.append((method, endpoint, payload))
-            if method == "PATCH":
-                raise ApiError(
-                    "Pretix PATCH events/template/settings failed: 400 "
-                    '{"name_scheme":["\\"full\\" is not a valid choice."]}'
-                )
-            return settings.copy()
-
-        monkeypatch.setattr(provision_environment, "pretix_req", request)
-        provision_environment.reconcile_pretix_event_settings(
-            "template",
-            {"name_scheme": "full", "attendee_names_asked": True},
-            ("name_scheme",),
-        )
-
-        assert requests == [
-            ("PATCH", "events/template/settings", {"name_scheme": "full"}),
-            ("GET", "events/template/settings", None),
-        ]
-
-    def test_template_name_scheme_mismatch_after_rejection_fails(self, monkeypatch):
-        from tools.common.ansible_events_lib import ApiError
-        from tools.environment import provision_environment
-
-        settings = {"name_scheme": "given_family"}
-
-        def request(method, endpoint, payload=None):
-            if method == "PATCH":
-                raise ApiError(
-                    "Pretix PATCH events/template/settings failed: 400 "
-                    '{"name_scheme":["\\"full\\" is not a valid choice."]}'
-                )
-            return settings.copy()
-
-        monkeypatch.setattr(provision_environment, "pretix_req", request)
-        with pytest.raises(ApiError, match="current value still differs"):
-            provision_environment.reconcile_pretix_event_settings(
-                "template",
-                {"name_scheme": "full"},
-                ("name_scheme",),
-            )
 
     def test_template_creation_uses_only_public_event_api_fields(self, monkeypatch):
         from tools.environment import provision_environment
@@ -1177,8 +2481,7 @@ class TestProvisioningPermissions:
 
         monkeypatch.setattr(provision_environment, "pretix_req", request)
         monkeypatch.setattr(provision_environment, "reconcile_pretix_event_settings", lambda *_: None)
-        monkeypatch.setattr(provision_environment, "reconcile_template_ticket", lambda: None)
-        monkeypatch.setattr(provision_environment, "reconcile_template_item_meta_property", lambda: None)
+        monkeypatch.setattr(provision_environment, "reconcile_template_ticket", lambda: 7)
         monkeypatch.setattr(provision_environment, "reconcile_template_checkout_sso", lambda: None)
 
         provision_environment.reconcile_pretix_template([])
@@ -1189,7 +2492,7 @@ class TestProvisioningPermissions:
         assert payload["live"] is False
         assert payload["is_public"] is False
         assert payload["timezone"] == "UTC"
-        assert payload["plugins"] == [provision_environment.DISCOURSE_AUTH_PLUGIN]
+        assert payload["plugins"] == [provision_environment.PRETIX_DISCOURSE_AUTH_PLUGIN]
         assert "is_template" not in payload
 
     def test_existing_template_does_not_require_api_unsupported_marker(self, monkeypatch):
@@ -1200,8 +2503,7 @@ class TestProvisioningPermissions:
 
         monkeypatch.setattr(provision_environment, "pretix_req", unexpected_request)
         monkeypatch.setattr(provision_environment, "reconcile_pretix_event_settings", lambda *_: None)
-        monkeypatch.setattr(provision_environment, "reconcile_template_ticket", lambda: None)
-        monkeypatch.setattr(provision_environment, "reconcile_template_item_meta_property", lambda: None)
+        monkeypatch.setattr(provision_environment, "reconcile_template_ticket", lambda: 7)
         monkeypatch.setattr(provision_environment, "reconcile_template_checkout_sso", lambda: None)
 
         provision_environment.reconcile_pretix_template(
@@ -1211,7 +2513,7 @@ class TestProvisioningPermissions:
                     "live": False,
                     "is_public": False,
                     "timezone": "UTC",
-                    "plugins": [provision_environment.DISCOURSE_AUTH_PLUGIN],
+                    "plugins": [provision_environment.PRETIX_DISCOURSE_AUTH_PLUGIN],
                 }
             ]
         )
@@ -1220,7 +2522,7 @@ class TestProvisioningPermissions:
         from tools.environment import provision_environment
 
         requests = []
-        settings = {provision_environment.CHECKOUT_SSO_SETTING: False}
+        settings = {provision_environment.PRETIX_CHECKOUT_SSO_SETTING: False}
 
         def request(method, endpoint, payload=None):
             requests.append((method, endpoint, payload))
@@ -1236,7 +2538,7 @@ class TestProvisioningPermissions:
             (
                 "PATCH",
                 f"events/{provision_environment.TEMPLATE_SLUG}/settings",
-                {provision_environment.CHECKOUT_SSO_SETTING: True},
+                {provision_environment.PRETIX_CHECKOUT_SSO_SETTING: True},
             ),
         ]
 
@@ -1260,8 +2562,7 @@ class TestProvisioningPermissions:
 
         monkeypatch.setattr(provision_environment, "pretix_req", request)
         monkeypatch.setattr(provision_environment, "reconcile_pretix_event_settings", lambda *_: None)
-        monkeypatch.setattr(provision_environment, "reconcile_template_item_meta_property", lambda: None)
-        monkeypatch.setattr(provision_environment, "reconcile_template_ticket", lambda: None)
+        monkeypatch.setattr(provision_environment, "reconcile_template_ticket", lambda: 7)
         monkeypatch.setattr(provision_environment, "reconcile_template_checkout_sso", lambda: None)
 
         provision_environment.reconcile_pretix_template([event.copy()])
@@ -1270,7 +2571,7 @@ class TestProvisioningPermissions:
             (
                 "PATCH",
                 f"events/{provision_environment.TEMPLATE_SLUG}",
-                {"plugins": ["pretix_discourse_auth", "pretix_other_plugin"]},
+                {"plugins": [provision_environment.PRETIX_DISCOURSE_AUTH_PLUGIN, "pretix_other_plugin"]},
             )
         ]
 
@@ -1521,7 +2822,7 @@ class TestProvisioningPermissions:
         with pytest.raises(SystemExit):
             ansible_events_lib.run_cli(fail)
 
-        assert "❌ API request failed: test failure" in caplog.text
+        assert "❌ Command failed: test failure" in caplog.text
 
     def test_city_category_uses_reply_only_default_and_city_organiser_access(self, monkeypatch, caplog):
         import logging
@@ -1643,3 +2944,744 @@ class TestProvisioningPermissions:
         ]
         assert current[12]["moderating_group_ids"] == [15]
         assert current[12]["group_permissions"] == [{"group_id": 0, "group_name": "everyone", "permission_type": 2}]
+
+
+class TestForumFirstEventCreation:
+    def test_forum_topic_rejects_explicit_draft_only_capacity_even_when_zero(self, monkeypatch):
+        from tools.events import create_event
+
+        monkeypatch.setattr(
+            "sys.argv",
+            ["create_event", "--forum-topic", "https://forum.ansible.com/t/london/123", "--capacity", "0"],
+        )
+        with pytest.raises(SystemExit) as error:
+            create_event.main()
+        assert error.value.code == 2
+
+    def test_pretix_clone_uses_template_query_parameter(self, monkeypatch):
+        from tools.events import create_event, sync_luma
+
+        city = create_event.get_city("london")
+        assert city is not None
+        requests = []
+        event = {
+            "slug": "london-feb-2027",
+            "name": {"en": "Ansible London: Feb 2027"},
+            "date_from": "2027-02-24T18:00:00",
+            "date_to": "2027-02-24T21:00:00",
+            "timezone": "Europe/London",
+            "plugins": [create_event.PRETIX_DISCOURSE_AUTH_PLUGIN],
+        }
+        list_data = {
+            "events": [],
+            "teams": [{"id": 42, "name": city.team_name}],
+            "events/london-feb-2027/quotas": [],
+            "events/london-feb-2027/items": [{"id": 7, "name": {"en": "RSVP"}}],
+        }
+
+        def list_all(endpoint):
+            return list_data[endpoint]
+
+        def request(method, endpoint, payload=None):
+            requests.append((method, endpoint, payload))
+            if method == "GET" and endpoint == f"events/{create_event.TEMPLATE_SLUG}":
+                return {
+                    "slug": create_event.TEMPLATE_SLUG,
+                    "plugins": [create_event.PRETIX_DISCOURSE_AUTH_PLUGIN],
+                }
+            if method == "GET" and endpoint == f"events/{create_event.TEMPLATE_SLUG}/settings":
+                return {create_event.PRETIX_CHECKOUT_SSO_SETTING: True}
+            if method == "POST" and endpoint == f"events?clone_from={create_event.TEMPLATE_SLUG}":
+                event.update(payload)
+                event["plugins"] = [create_event.PRETIX_DISCOURSE_AUTH_PLUGIN]
+                return {"slug": "london-feb-2027"}
+            if method == "GET" and endpoint == "events/london-feb-2027":
+                return event.copy()
+            if method == "GET" and endpoint == "events/london-feb-2027/settings":
+                return {create_event.PRETIX_CHECKOUT_SSO_SETTING: True}
+            if method == "GET" and endpoint == "teams/42":
+                return {"limit_events": []}
+            return {}
+
+        monkeypatch.setattr(create_event, "check_event_exists", lambda slug: slug == create_event.TEMPLATE_SLUG)
+        monkeypatch.setattr(create_event, "pretix_list_all", list_all)
+        monkeypatch.setattr(create_event, "pretix_req", request)
+        from tools.environment import provision_environment
+
+        monkeypatch.setattr(provision_environment, "reconcile_pretix_event_settings", lambda *_args, **_kwargs: None)
+
+        source = {
+            "city": city,
+            "start": sync_luma.datetime(2027, 2, 24, 18, 0),
+            "end": sync_luma.datetime(2027, 2, 24, 21, 0),
+            "url": "https://forum.ansible.com/t/ansible-london-feb-2027/12345",
+            "name": "Ansible London: Feb 2027",
+            "capacity": 100,
+            "timezone": "Europe/London",
+        }
+        url = create_event._provision_pretix_from_forum(source)
+
+        create_request = next(call for call in requests if call[0] == "POST")
+        assert create_request[1] == f"events?clone_from={create_event.TEMPLATE_SLUG}"
+        assert create_request[2]["meta_data"]["forum_topic_url"].endswith("/12345")
+        assert "clone_from" not in create_request[2]
+        assert url.endswith("/ansible-meetups/london-feb-2027/")
+
+        list_data["events"] = [event.copy()]
+        assert create_event._provision_pretix_from_forum(source) == url
+        assert sum(call[0] == "POST" and call[1].startswith("events?clone_from=") for call in requests) == 1
+
+    def test_pretix_template_preflight_fails_closed_if_checkout_sso_is_disabled(self, monkeypatch):
+        from tools.events import create_event
+
+        monkeypatch.setattr(
+            create_event,
+            "pretix_req",
+            lambda method, endpoint, payload=None: (
+                {"slug": create_event.TEMPLATE_SLUG, "plugins": [create_event.PRETIX_DISCOURSE_AUTH_PLUGIN]}
+                if endpoint == f"events/{create_event.TEMPLATE_SLUG}"
+                else {create_event.PRETIX_CHECKOUT_SSO_SETTING: False}
+            ),
+        )
+
+        with pytest.raises(create_event.ApiError) as exc_info:
+            create_event._preflight_pretix_template()
+        assert "does not require Forum SSO checkout" in str(exc_info.value)
+
+    def test_pretix_template_preflight_fails_closed_if_plugin_is_missing(self, monkeypatch):
+        from tools.events import create_event
+
+        monkeypatch.setattr(
+            create_event,
+            "pretix_req",
+            Mock(return_value={"slug": create_event.TEMPLATE_SLUG, "plugins": ["pretix_other_plugin"]}),
+        )
+
+        with pytest.raises(create_event.ApiError) as exc_info:
+            create_event._preflight_pretix_template()
+        assert "missing 'pretix_discourse_auth'" in str(exc_info.value)
+
+    def test_existing_pretix_event_reconciliation_updates_details_and_enables_sso(self, monkeypatch):
+        from tools.events import create_event, sync_luma
+        from tools.environment import provision_environment
+
+        city = create_event.get_city("london")
+        assert city is not None
+        event = {
+            "slug": "london-feb-2027",
+            "name": {"en": "Old title"},
+            "date_from": "2027-02-23T18:00:00",
+            "date_to": "2027-02-23T21:00:00",
+            "timezone": "Europe/London",
+            "plugins": ["pretix_other_plugin"],
+        }
+        settings = {create_event.PRETIX_CHECKOUT_SSO_SETTING: False}
+        requests = []
+
+        def request(method, endpoint, payload=None):
+            requests.append((method, endpoint, payload))
+            if endpoint == "events/london-feb-2027" and method == "PATCH":
+                event.update(payload)
+                return event.copy()
+            if endpoint == "events/london-feb-2027":
+                return event.copy()
+            if endpoint == "events/london-feb-2027/settings" and method == "PATCH":
+                settings.update(payload)
+            if endpoint == "events/london-feb-2027/settings":
+                return settings.copy()
+            raise AssertionError(f"Unexpected Pretix request: {method} {endpoint}")
+
+        monkeypatch.setattr(create_event, "pretix_req", request)
+        monkeypatch.setattr(
+            provision_environment,
+            "reconcile_pretix_event_settings",
+            lambda _slug, settings: requests.append(("SETTINGS", settings)),
+        )
+        monkeypatch.setattr(create_event, "pretix_list_all", lambda _endpoint: [{"id": 7, "name": {"en": "RSVP"}}])
+        create_event._reconcile_pretix_event(
+            {
+                "city": city,
+                "start": sync_luma.datetime(2027, 2, 24, 18, 0),
+                "end": sync_luma.datetime(2027, 2, 24, 21, 0),
+                "name": "Ansible London: Feb 2027",
+                "timezone": "Europe/London",
+            },
+            "london-feb-2027",
+        )
+
+        event_patch = next(call[2] for call in requests if call[0] == "PATCH" and call[1] == "events/london-feb-2027")
+        assert event_patch["name"] == {"en": "Ansible London: Feb 2027"}
+        assert event_patch["date_from"] == "2027-02-24T18:00:00Z"
+        assert event_patch["date_to"] == "2027-02-24T21:00:00Z"
+        assert event_patch["plugins"] == [create_event.PRETIX_DISCOURSE_AUTH_PLUGIN, "pretix_other_plugin"]
+        event_settings = next(call[1] for call in requests if call[0] == "SETTINGS")
+        assert event_settings["invoice_address_asked"] is False
+        assert event_settings["attendee_names_asked"] is True
+        assert event_settings["attendee_names_required"] is True
+        assert event_settings[create_event.PRETIX_CHECKOUT_SSO_SETTING] is True
+
+    def test_existing_pretix_event_with_utc_dates_is_not_repatched(self, monkeypatch):
+        from tools.events import create_event, sync_luma
+        from tools.environment import provision_environment
+
+        event = {
+            "slug": "london-feb-2027",
+            "name": {"en": "Ansible London: Feb 2027"},
+            "date_from": "2027-02-24T18:00:00Z",
+            "date_to": "2027-02-24T21:00:00Z",
+            "timezone": "Europe/London",
+            "plugins": [create_event.PRETIX_DISCOURSE_AUTH_PLUGIN, "pretix_other_plugin"],
+        }
+        requests = []
+
+        def request(method, endpoint, payload=None):
+            requests.append((method, endpoint, payload))
+            if endpoint == "events/london-feb-2027":
+                return event.copy()
+            if endpoint == "events/london-feb-2027/settings":
+                return {create_event.PRETIX_CHECKOUT_SSO_SETTING: True}
+            raise AssertionError(f"Unexpected Pretix request: {method} {endpoint}")
+
+        monkeypatch.setattr(create_event, "pretix_req", request)
+        monkeypatch.setattr(provision_environment, "reconcile_pretix_event_settings", lambda *_args, **_kwargs: None)
+        monkeypatch.setattr(create_event, "pretix_list_all", lambda _endpoint: [{"id": 7, "name": {"en": "RSVP"}}])
+        create_event._reconcile_pretix_event(
+            {
+                "start": sync_luma.datetime(2027, 2, 24, 18, 0),
+                "end": sync_luma.datetime(2027, 2, 24, 21, 0),
+                "name": "Ansible London: Feb 2027",
+                "timezone": "Europe/London",
+            },
+            "london-feb-2027",
+        )
+
+        assert not any(method == "PATCH" for method, _, _ in requests)
+
+    def test_final_forum_update_removes_legacy_share_sections_and_preserves_luma_footer(self, monkeypatch):
+        from tools.events import create_event, sync_luma
+
+        raw = create_event.build_forum_draft_markdown(
+            city="london",
+            event_name="Ansible London: Feb 2027",
+            start=sync_luma.datetime(2027, 2, 24, 18, 0),
+            end=sync_luma.datetime(2027, 2, 24, 21, 0),
+            timezone="Europe/London",
+            capacity=100,
+            organiser="alice",
+            venue="Red Hat, 20 York Road, London, SE1 7ND",
+            agenda="Two talks and community networking.",
+            cfp="Reply with a title and short abstract.",
+        )
+        # Model a post that still has both obsolete generated share sections.
+        raw = raw.split("### Accessibility and getting there", maxsplit=1)[0].rstrip()
+        raw += "\n\n### Share\n\nOld plain-text share copy.\n\n### Share this event\n\nOld broken social links.\n"
+        luma_url = "https://luma.com/ansible-london"
+        raw += (
+            f"\n\n{sync_luma.FOOTER_START}\n\n"
+            f"Also listed on Luma: [View the event]({luma_url})\n\n{sync_luma.FOOTER_END}\n"
+        )
+        discourse_update = Mock(return_value={})
+        monkeypatch.setattr(create_event, "discourse_req", discourse_update)
+
+        updated = create_event._update_forum_post(
+            post_id=123,
+            raw=raw,
+            run_as="alice",
+            pretix_url="https://rsvp.ansible.com/ansible-meetups/london-feb-2027/",
+            luma_url=luma_url,
+        )
+
+        assert f"Also listed on Luma: [View the event]({luma_url})" in updated
+        assert "### Share" not in updated
+        assert "Share this event" not in updated
+        assert "Old broken social links" not in updated
+        pretix_url = "https://rsvp.ansible.com/ansible-meetups/london-feb-2027/"
+        assert f"[RSVP via Pretix]({pretix_url})" in updated
+        assert updated.count(sync_luma.FOOTER_START) == 1
+        metadata = create_event.parse_event_metadata(updated)
+        assert metadata["luma_url"] == luma_url
+        assert metadata["pretix_url"] == pretix_url
+        discourse_update.assert_called_once()
+
+    def test_public_readability_does_not_control_luma_release_visibility(self):
+        from tools.events import sync_luma
+
+        event = sync_luma.ForumEvent(
+            topic_id=123,
+            post_id=456,
+            title="Ansible Meetup in London",
+            event_type="meetup",
+            url="https://forum.ansible.com/t/london/123",
+            raw="Agenda",
+            start_at=sync_luma.datetime(2027, 3, 12, 18, 0, tzinfo=sync_luma.UTC),
+            end_at=None,
+            timezone="Etc/UTC",
+            location=None,
+            recurring=False,
+            can_edit=True,
+            pretix_url="https://rsvp.ansible.com/ansible-meetups/london-mar-2027/",
+            forum_is_public=True,
+            luma_is_public=False,
+        )
+
+        assert sync_luma._create_payload(event)["visibility"] == "private"
+
+    def test_event_metadata_round_trips_and_updates_only_requested_fields(self):
+        from tools.events import create_event
+
+        raw = create_event.event_metadata(city="London", capacity=80, organiser="alice")
+        assert create_event.parse_event_metadata(raw) == {
+            "city": "london",
+            "capacity": 80,
+            "organiser": "alice",
+            "pretix_url": None,
+            "luma_url": None,
+        }
+        updated = create_event.update_event_metadata(
+            raw, pretix_url="https://rsvp.ansible.com/ansible/london-mar-2027/"
+        )
+        metadata = create_event.parse_event_metadata(updated)
+        assert metadata["pretix_url"] == "https://rsvp.ansible.com/ansible/london-mar-2027/"
+        assert metadata["luma_url"] is None
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            "no metadata",
+            "<!-- meetup-event-meta:v1 {bad json} -->",
+            "<!-- meetup-event-meta:v1 {} --><!-- meetup-event-meta:v1 {} -->",
+        ],
+    )
+    def test_event_metadata_rejects_missing_malformed_or_duplicate_markers(self, raw):
+        from tools.events import create_event
+
+        with pytest.raises(create_event.ApiError):
+            create_event.parse_event_metadata(raw)
+
+    def test_forum_draft_uses_canonical_city_and_includes_editable_capacity(self):
+        from tools.events import create_event
+
+        markdown = create_event.build_forum_draft_markdown(
+            city="london",
+            event_name="Ansible Community Meetup — London",
+            start=create_event.datetime(2027, 3, 12, 18, 0),
+            end=create_event.datetime(2027, 3, 12, 21, 0),
+            timezone="Europe/London",
+            capacity=80,
+            organiser="alice",
+            venue="Community Hall",
+            agenda="Ansible automation stories",
+            cfp="Reply with a title and abstract",
+        )
+
+        assert '[event start="2027-03-12T18:00:00" end="2027-03-12T21:00:00"' in markdown
+        assert '<!-- meetup-event-meta:v1 {"city":"london","capacity":80,"organiser":"alice"' in markdown
+        assert "### Details" not in markdown
+        assert "**Date**" not in markdown
+        assert "**Time**" not in markdown
+        assert "**Venue:** Community Hall" in markdown
+        assert "Reply with a title and abstract" in markdown
+        assert "Pretix registration link will be added after review." in markdown
+
+    def test_local_event_time_rejects_offsets_and_end_must_follow_start(self):
+        from tools.events import create_event
+
+        with pytest.raises(create_event.ApiError, match="without a timezone offset"):
+            create_event._local_datetime("2027-03-12T18:00+01:00", "Start")
+        with pytest.raises(create_event.ApiError, match="for example 2030-05-05T18:00"):
+            create_event._local_datetime("2030-05-0518:00", "Start")
+        with pytest.raises(create_event.ApiError):
+            create_event._forum_topic_id("https://forum.ansible.com/events")
+
+    def test_source_validation_reports_each_content_check_and_rejects_placeholders(self, capsys):
+        from tools.events import create_event
+
+        valid_post = (
+            "## Ansible Meetup in London\n"
+            "### RSVP\nPretix registration link will be added after review.\n"
+            "### Agenda\nWelcome, two talks, and community networking.\n"
+            "### Call for proposals\nReply with a title, short abstract, and one-line speaker bio.\n"
+        )
+        create_event.validate_forum_event_content(
+            valid_post,
+            event_name="Ansible Meetup in London",
+            pretix_url=None,
+        )
+        output = capsys.readouterr().out
+        assert "[PASS] Post heading" in output
+        assert "[PASS] Call for proposals" in output
+        assert "[PASS] RSVP" in output
+
+        story_post = valid_post.replace("### Call for proposals", "## Share your story")
+        create_event.validate_forum_event_content(
+            story_post,
+            event_name="Ansible Meetup in London",
+            pretix_url=None,
+        )
+        assert "[PASS] Call for proposals" in capsys.readouterr().out
+
+        invalid_story_post = story_post.replace("## Share your story", "### Share your story")
+        with pytest.raises(create_event.ApiError, match="Call for proposals"):
+            create_event.validate_forum_event_content(
+                invalid_story_post,
+                event_name="Ansible Meetup in London",
+                pretix_url=None,
+            )
+
+        invalid_post = valid_post.replace(
+            "Welcome, two talks, and community networking.", "Agenda to be confirmed."
+        ).replace(
+            "Reply with a title, short abstract, and one-line speaker bio.",
+            "CFP details to be added.",
+        )
+        with pytest.raises(create_event.ApiError, match="Call for proposals"):
+            create_event.validate_forum_event_content(
+                invalid_post,
+                event_name="Ansible Meetup in London",
+                pretix_url=None,
+            )
+        output = capsys.readouterr().out
+        assert "[FAIL] Call for proposals" in output
+        assert "[PASS] RSVP" in output
+        with pytest.raises(create_event.ApiError, match="RSVP"):
+            create_event.validate_forum_event_content(
+                valid_post.replace(
+                    "Pretix registration link will be added after review.",
+                    "[RSVP via Pretix](https://rsvp.ansible.com/wrong-event/)",
+                ),
+                event_name="Ansible Meetup in London",
+                pretix_url="https://rsvp.ansible.com/london-mar-2027/",
+            )
+
+    def test_source_validation_ignores_agenda_and_accepts_h2_rsvp(self, capsys):
+        from tools.events import create_event
+
+        forum_post = (
+            "## Ansible London: Feb 2027\n"
+            "## Agenda\n\n* Topic 1\n* Topic 2\n* Your talk here?\n\n"
+            "## Share your story\n\nReply with a talk title and abstract for review.\n\n"
+            "## RSVP\n\n"
+            "**[RSVP via Pretix](https://rsvp.ansible.com/ansible-meetups/london-feb-2027/)**\n"
+        )
+        create_event.validate_forum_event_content(
+            forum_post,
+            event_name="Ansible London: Feb 2027",
+            pretix_url="https://rsvp.ansible.com/ansible-meetups/london-feb-2027/",
+        )
+        output = capsys.readouterr().out
+        assert "Agenda" not in output
+        assert "[PASS] Call for proposals" in output
+        assert "[PASS] RSVP: matches the URL in hidden metadata" in output
+
+    def test_luma_visibility_tracks_forum_public_readability_and_registration_stays_closed(self):
+        from tools.events import sync_luma
+
+        event = sync_luma.ForumEvent(
+            topic_id=123,
+            post_id=456,
+            title="Ansible Meetup in London",
+            event_type="meetup",
+            url="https://forum.ansible.com/t/london/123",
+            raw="<!-- meetup-event-meta:v1 {} -->",
+            start_at=sync_luma.datetime(2027, 3, 12, 18, 0, tzinfo=sync_luma.ZoneInfo("Europe/London")),
+            end_at=sync_luma.datetime(2027, 3, 12, 21, 0, tzinfo=sync_luma.ZoneInfo("Europe/London")),
+            timezone="Europe/London",
+            location="Community Hall",
+            recurring=False,
+            can_edit=True,
+            pretix_url="https://rsvp.ansible.com/ansible-meetups/london-mar-2027/",
+            source_managed=True,
+            forum_is_public=False,
+        )
+        payload = sync_luma._create_payload(event)
+        assert payload["visibility"] == "private"
+        assert payload["registration_open"] is False
+        assert "is_visible" not in payload
+
+        event.forum_is_public = True
+        payload = sync_luma._create_payload(event)
+        assert payload["visibility"] == "public"
+        assert payload["registration_open"] is False
+
+    def test_private_forum_topic_is_skipped_by_general_sync(self, monkeypatch):
+        from tools.events import sync_luma
+
+        topic_id = 123
+        topic = {
+            "id": topic_id,
+            "title": "Ansible Meetup in London",
+            "tags": ["meetup"],
+            "post_stream": {"posts": [{"id": 456, "post_number": 1, "can_edit": True}]},
+        }
+        raw = (
+            '[event start="2027-03-12T18:00:00" end="2027-03-12T21:00:00" '
+            'timezone="Europe/London"]\n[/event]\n\n## Ansible Meetup in London\n\nAgenda\n\n'
+            "[RSVP via Pretix](https://rsvp.ansible.com/ansible-meetups/london-mar-2027/)\n"
+        )
+        monkeypatch.setattr(sync_luma, "safe_discourse_text_req", Mock(return_value=raw))
+        monkeypatch.setattr(sync_luma, "list_luma_events", Mock(return_value=[]))
+        monkeypatch.setattr(sync_luma, "discourse_topic_is_public", Mock(return_value=False))
+
+        candidates = sync_luma.build_candidates(
+            selected_topic_ids={topic_id},
+            selected_topics={topic_id: topic},
+        )
+
+        assert len(candidates) == 1
+        assert candidates[0].action == "skip"
+        assert candidates[0].reason == "Forum topic is not publicly readable yet"
+
+    def test_explicit_private_topic_provisioning_creates_private_luma_event(self, monkeypatch):
+        from tools.events import sync_luma
+
+        topic_id = 123
+        topic = {
+            "id": topic_id,
+            "title": "Ansible Meetup in London",
+            "tags": ["meetup"],
+            "post_stream": {"posts": [{"id": 456, "post_number": 1, "can_edit": True}]},
+        }
+        raw = (
+            '[event start="2027-03-12T18:00:00" end="2027-03-12T21:00:00" '
+            'timezone="Europe/London"]\n[/event]\n\n## Ansible Meetup in London\n\nAgenda\n'
+            "[RSVP via Pretix](https://rsvp.ansible.com/ansible-meetups/london-mar-2027/)\n"
+        )
+        monkeypatch.setattr(sync_luma, "safe_discourse_text_req", Mock(return_value=raw))
+        monkeypatch.setattr(sync_luma, "list_luma_events", Mock(return_value=[]))
+        monkeypatch.setattr(sync_luma, "discourse_topic_is_public", Mock(return_value=False))
+
+        candidates = sync_luma.build_candidates(
+            selected_topic_ids={topic_id},
+            selected_topics={topic_id: topic},
+            allow_private_forum_topics=True,
+        )
+
+        assert len(candidates) == 1
+        assert candidates[0].action == "create"
+        payload = sync_luma._create_payload(candidates[0])
+        assert payload["visibility"] == "private"
+        assert payload["registration_open"] is False
+
+    @pytest.mark.parametrize(
+        ("forum_is_public", "existing_visibility", "expected_visibility"),
+        [(True, "private", "public"), (False, "public", "private")],
+    )
+    def test_forum_visibility_transition_reconciles_luma_without_opening_registration(
+        self, monkeypatch, forum_is_public, existing_visibility, expected_visibility
+    ):
+        from tools.events import sync_luma
+
+        topic_id = 123
+        luma_url = "https://luma.com/london-meetup"
+        raw = (
+            '[event start="2026-10-17T18:00:00" end="2026-10-17T21:00:00" '
+            'timezone="Europe/London"]\n[/event]\n\n## Ansible Meetup in London\n\nAgenda\n\n'
+            "[RSVP via Pretix](https://rsvp.ansible.com/ansible-meetups/london-oct-2026/)\n\n"
+            f"{sync_luma.FOOTER_START}\n\nAlso listed on Luma: [View the event]({luma_url})\n\n"
+            f"{sync_luma.FOOTER_END}"
+        )
+        topic = {
+            "id": topic_id,
+            "title": "Ansible Meetup in London",
+            "tags": ["meetup"],
+            "post_stream": {"posts": [{"id": 456, "post_number": 1, "can_edit": True}]},
+        }
+        source_event = sync_luma._topic_event(topic, topic, raw)
+        assert source_event is not None
+        source_event.forum_is_public = existing_visibility == "public"
+        existing_details = sync_luma._create_payload(source_event)
+        existing_details["visibility"] = existing_visibility
+        existing_details.update({"api_id": "evt-123", "slug": "london-meetup", "access": "manage"})
+        monkeypatch.setattr(sync_luma, "list_forum_topics", Mock(return_value=[topic]))
+        monkeypatch.setattr(sync_luma, "safe_discourse_req", Mock(return_value=topic))
+        monkeypatch.setattr(sync_luma, "safe_discourse_text_req", Mock(return_value=raw))
+        monkeypatch.setattr(sync_luma, "list_luma_events", Mock(return_value=[existing_details]))
+        monkeypatch.setattr(sync_luma, "_luma_event_details", Mock(return_value=existing_details))
+        monkeypatch.setattr(sync_luma, "discourse_topic_is_public", Mock(return_value=forum_is_public))
+
+        candidates = sync_luma.build_candidates(
+            now=sync_luma.datetime(2026, 12, 22, tzinfo=sync_luma.UTC),
+        )
+
+        assert len(candidates) == 1
+        candidate = candidates[0]
+        assert candidate.outside_window is True
+        assert candidate.action == "update"
+        assert candidate.reason == "Luma fields differ: Visibility"
+        luma_request = Mock(return_value={})
+        monkeypatch.setattr(sync_luma, "luma_req", luma_request)
+        monkeypatch.setattr(sync_luma, "safe_discourse_req", Mock())
+
+        sync_luma._apply_one(candidate)
+
+        payload = luma_request.call_args.kwargs["payload"]
+        assert payload["visibility"] == expected_visibility
+        assert payload["registration_open"] is False
+
+    def test_apply_aborts_if_forum_public_read_status_changed_after_plan(self, monkeypatch):
+        from tools.events import sync_luma
+
+        event = sync_luma.ForumEvent(
+            topic_id=123,
+            post_id=456,
+            title="Ansible Meetup in London",
+            event_type="meetup",
+            url="https://forum.ansible.com/t/london-meetup/123",
+            raw="Event details",
+            start_at=sync_luma.datetime(2027, 3, 12, 18, 0, tzinfo=sync_luma.ZoneInfo("Europe/London")),
+            end_at=None,
+            timezone="Europe/London",
+            location=None,
+            recurring=False,
+            can_edit=True,
+            forum_is_public=False,
+            action="create",
+        )
+        monkeypatch.setattr(sync_luma, "discourse_topic_is_public", Mock(return_value=True))
+        luma_request = Mock()
+        monkeypatch.setattr(sync_luma, "luma_req", luma_request)
+
+        with pytest.raises(sync_luma.ApiError, match="public-read status changed after the plan"):
+            sync_luma._apply_one(event)
+
+        luma_request.assert_not_called()
+
+    def test_load_forum_event_reads_metadata_without_requiring_a_category(self, monkeypatch):
+        from tools.events import create_event
+
+        raw = (
+            '[event start="2027-03-12T18:00:00" end="2027-03-12T21:00:00" '
+            'timezone="Europe/London" name="Ansible Meetup in London"]\n[/event]\n'
+            "\n## Ansible Meetup in London\n\n"
+            "### RSVP\n\nPretix registration link will be added after review.\n\n"
+            "### Agenda\n\nWelcome, two talks, and community networking.\n\n"
+            "### Call for proposals\n\nReply with a talk title, short abstract, and one-line speaker bio.\n\n"
+            + create_event.event_metadata(city="london", capacity=80, organiser="alice")
+        )
+        topic = {
+            "id": 123,
+            "slug": "london-meetup",
+            "category_id": 999,
+            "title": "Ansible Meetup in London",
+            "post_stream": {"posts": [{"id": 456, "post_number": 1, "username": "alice"}]},
+        }
+        group_checks = []
+
+        def user_in_group(username, group_name):
+            group_checks.append((username, group_name))
+            return True
+
+        monkeypatch.setattr(create_event, "discourse_user_in_group", user_in_group)
+        monkeypatch.setattr(
+            create_event,
+            "discourse_req",
+            lambda method, endpoint, **kwargs: topic if endpoint == "t/123.json" else raw,
+        )
+
+        source = create_event.load_forum_event("https://forum.ansible.com/t/london-meetup/123")
+        assert source["topic_id"] == 123
+        assert source["post_id"] == 456
+        assert source["city"].slug == "london"
+        assert source["capacity"] == 80
+        assert source["name"] == "Ansible Meetup in London"
+        assert group_checks == [
+            ("alice", create_event.ALL_ORGANISERS_GROUP),
+            ("alice", "meetup-organisers-london"),
+        ]
+
+    def test_load_forum_event_rejects_organizer_missing_city_group(self, monkeypatch, capsys):
+        from tools.events import create_event
+
+        raw = (
+            '[event start="2027-03-12T18:00:00" end="2027-03-12T21:00:00" '
+            'timezone="Europe/London" name="Ansible Meetup in London"]\n[/event]\n'
+            "\n## Ansible Meetup in London\n\n"
+            "### RSVP\n\nPretix registration link will be added after review.\n\n"
+            "### Agenda\n\nWelcome, two talks, and community networking.\n\n"
+            "### Call for proposals\n\nReply with a talk title, short abstract, and one-line speaker bio.\n\n"
+            + create_event.event_metadata(city="london", capacity=80, organiser="alice")
+        )
+        topic = {
+            "id": 123,
+            "slug": "london-meetup",
+            "category_id": 999,
+            "title": "Ansible Meetup in London",
+            "post_stream": {"posts": [{"id": 456, "post_number": 1, "username": "alice"}]},
+        }
+
+        def user_in_group(_username, group_name):
+            return group_name == create_event.ALL_ORGANISERS_GROUP
+
+        monkeypatch.setattr(create_event, "discourse_user_in_group", user_in_group)
+        monkeypatch.setattr(
+            create_event,
+            "discourse_req",
+            lambda method, endpoint, **kwargs: topic if endpoint == "t/123.json" else raw,
+        )
+
+        with pytest.raises(create_event.ApiError, match="City organizer group"):
+            create_event.load_forum_event("https://forum.ansible.com/t/london-meetup/123")
+
+        output = capsys.readouterr().out
+        assert "[PASS] Organizer group: @alice belongs to meetup-all-organizers" in output
+        assert "[FAIL] City organizer group" in output
+
+    def test_load_forum_event_shows_got_and_expected_for_title_mismatch(self, monkeypatch, capsys):
+        from tools.events import create_event
+
+        raw = (
+            '[event start="2027-03-12T18:00:00" end="2027-03-12T21:00:00" '
+            'timezone="Europe/London" name="Ansible Meetup in London"]\n[/event]\n'
+            "\n## Ansible Meetup in London\n\n"
+            "### RSVP\n\nPretix registration link will be added after review.\n\n"
+            "### Agenda\n\nAgenda to be confirmed.\n\n"
+            "### Call for proposals\n\nReply with a talk title, short abstract, and one-line speaker bio.\n\n"
+            + create_event.event_metadata(city="london", capacity=80, organiser="alice")
+        )
+        topic = {
+            "id": 123,
+            "slug": "london-meetup",
+            "category_id": 999,
+            "title": "Ansible London, 24 February 2027",
+            "post_stream": {"posts": [{"id": 456, "post_number": 1, "username": "alice"}]},
+        }
+        monkeypatch.setattr(create_event, "discourse_user_in_group", lambda *_: True)
+        monkeypatch.setattr(
+            create_event,
+            "discourse_req",
+            lambda method, endpoint, **kwargs: topic if endpoint == "t/123.json" else raw,
+        )
+
+        with pytest.raises(create_event.ApiError, match="Forum topic title"):
+            create_event.load_forum_event("https://forum.ansible.com/t/london-meetup/123")
+
+        output = capsys.readouterr().out
+        assert "[FAIL] Forum topic title: does not match the Event block name" in output
+        assert 'Got: "Ansible London, 24 February 2027"' in output
+        assert 'Expected: the Event block name "Ansible Meetup in London"' in output
+
+    def test_draft_prints_raw_markdown_without_posting(self, monkeypatch, capsys):
+        from argparse import Namespace
+
+        from tools.events import create_event
+
+        answers = iter(["", "", "", "Community Hall", "Welcome, talks, and networking", "Reply with a proposal"])
+        monkeypatch.setattr(create_event, "input", lambda _prompt: next(answers), raising=False)
+        monkeypatch.setattr(create_event.sys, "stdin", Mock(isatty=Mock(return_value=True)))
+        monkeypatch.setattr(create_event, "discourse_req", Mock(side_effect=AssertionError("must not create")))
+        create_event.draft_forum_post(
+            Namespace(
+                organiser="alice",
+                city="London",
+                date="2027-03-12T18:00",
+                capacity=80,
+                venue=None,
+            )
+        )
+        output = capsys.readouterr().out
+        assert "Raw Forum Markdown (not posted)" in output
+        assert '[event start="2027-03-12T18:00:00"' in output
+        assert '"city":"london"' in output
+        assert "Welcome, talks, and networking" in output
+        assert "### Share" not in output
+        assert "Share on X" not in output
