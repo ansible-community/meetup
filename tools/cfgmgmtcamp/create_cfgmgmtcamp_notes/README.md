@@ -10,18 +10,18 @@ Three commands in chronological order for managing your track:
 
 ```bash
 # 1. Review all talks and identify ones to promote, looks for any talks that contain the term "ansible" in title, abstract, notes, etc
-python3 create-cfgmgmtcamp-notes.py --year 2026 --track ansible --list-talks
+uv run --with jinja2 python tools/cfgmgmtcamp/create_cfgmgmtcamp_notes/create-cfgmgmtcamp-notes.py --year 2026 --track ansible --list-talks
 
 # 2. Create Markdown file for all talks that are part of the Ansible track
-python3 create-cfgmgmtcamp-notes.py --year 2026 --track ansible --generate-notes
+uv run --with jinja2 python tools/cfgmgmtcamp/create_cfgmgmtcamp_notes/create-cfgmgmtcamp-notes.py --year 2026 --track ansible --generate-notes
 
 # 3. After event, identify which presenters need to upload slides
-python3 create-cfgmgmtcamp-notes.py --year 2026 --track ansible --check-for-slides
+uv run --with jinja2 python tools/cfgmgmtcamp/create_cfgmgmtcamp_notes/create-cfgmgmtcamp-notes.py --year 2026 --track ansible --check-for-slides
 ```
 
 ## Example output
 
-### ./create-cfgmgmtcamp-notes.py --year 2026 --generate-notes
+### uv run --with jinja2 python tools/cfgmgmtcamp/create_cfgmgmtcamp_notes/create-cfgmgmtcamp-notes.py --year 2026 --generate-notes
 ```
 CfgMgmtCamp 2026
 Track: Ansible
@@ -84,7 +84,7 @@ We'll wrap up with a live demo creating podman containers using Ansible on a boo
 ```
 
 
-### ./create-cfgmgmtcamp-notes.py --year 2026 --track ansible--check-for-slides
+### uv run --with jinja2 python tools/cfgmgmtcamp/create_cfgmgmtcamp_notes/create-cfgmgmtcamp-notes.py --year 2026 --track ansible --check-for-slides
 ```
 Tuesday | 16:50
   Title: Writing, running, and testing awesome Ansible content with natural language and AI - powered by Ansible's MCP server
@@ -127,6 +127,6 @@ Tuesday | 16:50
 
 ## Requirements
 
-```bash
-pip install jinja2
+```console
+uv run --with jinja2 python tools/cfgmgmtcamp/create_cfgmgmtcamp_notes/create-cfgmgmtcamp-notes.py --help
 ```
