@@ -16,11 +16,13 @@ from tools.common.cities import (
 )
 from tools.common.ansible_events_lib import (
     CITY_SLUG_RE,
+    DEFAULT_ITEM_PRICE,
     DISCOURSE_URL,
     EVENT_NAME_PREFIX,
     ORGANISER_TEAM_PREFIX,
     ORGANIZER_SLUG,
     PRETIX_URL,
+    PRETIX_DIRECT_CHECKOUT_SETTING,
     get_city,
 )
 
@@ -2476,13 +2478,18 @@ class TestProvisioningPermissions:
         from tools.environment import provision_environment
 
         requests = []
+        settings_calls = []
 
         def request(method, endpoint, payload=None):
             requests.append((method, endpoint, payload))
             return {**payload, "slug": provision_environment.TEMPLATE_SLUG}
 
         monkeypatch.setattr(provision_environment, "pretix_req", request)
-        monkeypatch.setattr(provision_environment, "reconcile_pretix_event_settings", lambda *_: None)
+        monkeypatch.setattr(
+            provision_environment,
+            "reconcile_pretix_event_settings",
+            lambda slug, settings: settings_calls.append((slug, settings)),
+        )
         monkeypatch.setattr(provision_environment, "reconcile_template_ticket", lambda: 7)
         monkeypatch.setattr(provision_environment, "reconcile_template_checkout_sso", lambda: None)
 
@@ -2496,6 +2503,8 @@ class TestProvisioningPermissions:
         assert payload["timezone"] == "UTC"
         assert payload["plugins"] == [provision_environment.PRETIX_DISCOURSE_AUTH_PLUGIN]
         assert "is_template" not in payload
+        assert settings_calls[0][0] == provision_environment.TEMPLATE_SLUG
+        assert settings_calls[0][1][PRETIX_DIRECT_CHECKOUT_SETTING] is True
 
     def test_existing_template_does_not_require_api_unsupported_marker(self, monkeypatch):
         from tools.environment import provision_environment
@@ -2658,9 +2667,10 @@ class TestProvisioningPermissions:
             ("PATCH", f"events/{provision_environment.TEMPLATE_SLUG}/items/7"),
             ("PATCH", f"events/{provision_environment.TEMPLATE_SLUG}/quotas/9"),
         ]
-        assert item["default_price"] == provision_environment.DEFAULT_ITEM_PRICE
+        assert item["default_price"] == DEFAULT_ITEM_PRICE
         assert item["active"] is True
         assert item["admission"] is True
+        assert item["generate_tickets"] is True
         assert quota["size"] == 100
         assert quota["items"] == [7]
 
@@ -2992,7 +3002,10 @@ class TestForumFirstEventCreation:
                     "plugins": [create_event.PRETIX_DISCOURSE_AUTH_PLUGIN],
                 }
             if method == "GET" and endpoint == f"events/{create_event.TEMPLATE_SLUG}/settings":
-                return {create_event.PRETIX_CHECKOUT_SSO_SETTING: True}
+                return {
+                    create_event.PRETIX_CHECKOUT_SSO_SETTING: True,
+                    create_event.PRETIX_DIRECT_CHECKOUT_SETTING: True,
+                }
             if method == "POST" and endpoint == f"events?clone_from={create_event.TEMPLATE_SLUG}":
                 event.update(payload)
                 event["plugins"] = [create_event.PRETIX_DISCOURSE_AUTH_PLUGIN]
@@ -3000,9 +3013,15 @@ class TestForumFirstEventCreation:
             if method == "GET" and endpoint == "events/london-feb-2027":
                 return event.copy()
             if method == "GET" and endpoint == "events/london-feb-2027/settings":
-                return {create_event.PRETIX_CHECKOUT_SSO_SETTING: True}
+                return {
+                    create_event.PRETIX_CHECKOUT_SSO_SETTING: True,
+                    create_event.PRETIX_DIRECT_CHECKOUT_SETTING: True,
+                }
             if method == "GET" and endpoint == "teams/42":
                 return {"limit_events": []}
+            if method == "PATCH" and endpoint == "events/london-feb-2027/items/7":
+                list_data["events/london-feb-2027/items"][0].update(payload or {})
+                return list_data["events/london-feb-2027/items"][0].copy()
             return {}
 
         monkeypatch.setattr(create_event, "check_event_exists", lambda slug: slug == create_event.TEMPLATE_SLUG)
@@ -3011,6 +3030,7 @@ class TestForumFirstEventCreation:
         from tools.environment import provision_environment
 
         monkeypatch.setattr(provision_environment, "reconcile_pretix_event_settings", lambda *_args, **_kwargs: None)
+        monkeypatch.setattr(provision_environment, "pretix_req", request)
 
         source = {
             "city": city,
@@ -3028,10 +3048,20 @@ class TestForumFirstEventCreation:
         assert create_request[2]["meta_data"]["forum_topic_url"].endswith("/12345")
         assert "clone_from" not in create_request[2]
         assert url.endswith("/ansible-meetups/london-feb-2027/")
+        rsvp_item_updates = [
+            call for call in requests if call[0] == "PATCH" and call[1] == "events/london-feb-2027/items/7"
+        ]
+        assert len(rsvp_item_updates) == 1
+        expected_updates = create_event.PRETIX_DEFAULT_ITEM_SETTINGS.copy()
+        expected_updates.pop("name")
+        assert rsvp_item_updates[0][2] == expected_updates
 
         list_data["events"] = [event.copy()]
         assert create_event._provision_pretix_from_forum(source) == url
         assert sum(call[0] == "POST" and call[1].startswith("events?clone_from=") for call in requests) == 1
+        assert (
+            len([call for call in requests if call[0] == "PATCH" and call[1] == "events/london-feb-2027/items/7"]) == 1
+        )
 
     def test_pretix_template_preflight_fails_closed_if_checkout_sso_is_disabled(self, monkeypatch):
         from tools.events import create_event
@@ -3049,6 +3079,26 @@ class TestForumFirstEventCreation:
         with pytest.raises(create_event.ApiError) as exc_info:
             create_event._preflight_pretix_template()
         assert "does not require Forum SSO checkout" in str(exc_info.value)
+
+    def test_pretix_template_preflight_fails_closed_if_direct_checkout_is_disabled(self, monkeypatch):
+        from tools.events import create_event
+
+        monkeypatch.setattr(
+            create_event,
+            "pretix_req",
+            lambda method, endpoint, payload=None: (
+                {"slug": create_event.TEMPLATE_SLUG, "plugins": [create_event.PRETIX_DISCOURSE_AUTH_PLUGIN]}
+                if endpoint == f"events/{create_event.TEMPLATE_SLUG}"
+                else {
+                    create_event.PRETIX_CHECKOUT_SSO_SETTING: True,
+                    create_event.PRETIX_DIRECT_CHECKOUT_SETTING: False,
+                }
+            ),
+        )
+
+        with pytest.raises(create_event.ApiError) as exc_info:
+            create_event._preflight_pretix_template()
+        assert "does not redirect directly to checkout" in str(exc_info.value)
 
     def test_pretix_template_preflight_fails_closed_if_plugin_is_missing(self, monkeypatch):
         from tools.events import create_event
@@ -3107,6 +3157,7 @@ class TestForumFirstEventCreation:
                 "end": sync_luma.datetime(2027, 2, 24, 21, 0),
                 "name": "Ansible London: Feb 2027",
                 "timezone": "Europe/London",
+                "url": "https://forum.ansible.com/t/ansible-london-feb-2027/12345",
             },
             "london-feb-2027",
         )
@@ -3121,6 +3172,26 @@ class TestForumFirstEventCreation:
         assert event_settings["attendee_names_asked"] is True
         assert event_settings["attendee_names_required"] is True
         assert event_settings[create_event.PRETIX_CHECKOUT_SSO_SETTING] is True
+        assert event_settings[create_event.PRETIX_DIRECT_CHECKOUT_SETTING] is True
+        assert event_settings["checkout_success_text"] == {
+            "en": (
+                "Thanks for registering! We’re happy you’re coming. See you at **Ansible London: Feb 2027** on "
+                "**24 February 2027**.\n\n"
+                "- **Join in:** [Reply to the event post]"
+                "(https://forum.ansible.com/t/ansible-london-feb-2027/12345). What would you like to learn about "
+                "Ansible?\n"
+                "- **Would you like to speak?** We need meetup speakers. Share an Ansible tip, demo, or short talk. "
+                "Reply to the post with your idea.\n"
+                "- **Invite others:** [Share the event post]"
+                "(https://forum.ansible.com/t/ansible-london-feb-2027/12345).\n\n"
+                "New to the Ansible Forum?\n\n"
+                "- [Read the welcome post]"
+                "(https://forum.ansible.com/t/welcome-to-the-ansible-community/5)\n"
+                "- [Get help with Ansible](https://forum.ansible.com/c/help/6/none)\n"
+                "- [Follow Ansible project updates](https://forum.ansible.com/c/project/7)\n"
+                "- [Read the Bullhorn newsletter](https://forum.ansible.com/c/news/bullhorn/17)"
+            )
+        }
 
     def test_existing_pretix_event_with_utc_dates_is_not_repatched(self, monkeypatch):
         from tools.events import create_event, sync_luma
@@ -3153,6 +3224,7 @@ class TestForumFirstEventCreation:
                 "end": sync_luma.datetime(2027, 2, 24, 21, 0),
                 "name": "Ansible London: Feb 2027",
                 "timezone": "Europe/London",
+                "url": "https://forum.ansible.com/t/ansible-london-feb-2027/12345",
             },
             "london-feb-2027",
         )

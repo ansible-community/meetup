@@ -130,10 +130,26 @@ A hidden Pretix event (`ansible-meetup-template-v6`) that is never published. Al
 | `invoice_address_asked` | `False` | Free events — no billing |
 | `attendee_names_asked` | `True` | Collect real name at checkout |
 | `attendee_names_required` | `True` | Name is mandatory |
+| `redirect_to_checkout_directly` | `True` | Go straight to checkout after adding the free RSVP |
 | `attendee_emails_asked` | `False` | Email comes from SSO |
 | `order_email_asked_twice` | `False` | No email confirmation step |
+| `ticket_download` | `True` | Make RSVP ticket PDFs available |
+| `mail_attach_tickets` | `True` | Attach ticket PDFs to order emails |
+| `mail_attach_ical` | `True` | Attach an `.ics` calendar snapshot to order emails |
 | `payment_term_last` | `null` | No payment deadline (free) |
 | `pretix_discourse_auth_require_checkout_sso` | `True` | Require Forum sign-in before attendee orders |
+
+```text
+New to the Ansible community?
+Welcome: https://forum.ansible.com/t/welcome-to-the-ansible-community/5
+Get help: https://forum.ansible.com/c/help/6/none
+Ansible project updates: https://forum.ansible.com/c/project/7
+Bullhorn newsletter: https://forum.ansible.com/c/news/bullhorn/17
+```
+
+Email content is not exposed by the public event settings API, and PDF plugin/provider activation is not managed by the provisioner. Set up the template and update existing events. For PDF tickets, enable **PDF ticket output** in **Settings → Plugins**, then enable it under **Settings → Tickets → Download formats**. Confirm the layout includes the ticket-secret QR code for Pretix Device. Template changes apply to future clones only. The RSVP item must have `generate_tickets: true`; `ticket_download` and `mail_attach_tickets` alone do not generate a PDF.
+
+Email subjects and bodies are configured in **Settings → E-Mail → E-mail content**. Set the **Free order**, **Placed order**, and **Order requires approval** subjects to `{event}`. Include the community links above, the live calendar URL `https://rsvp.ansible.com/ansible-meetups/{event_slug}/ical/`, and the event's Forum post URL. `{event_slug}` is available as a placeholder; the Forum URL is not. The attached `.ics` is a snapshot, while `/ical/` provides the live calendar feed.
 
 
 **Template Event Properties:**
@@ -147,7 +163,7 @@ A hidden Pretix event (`ansible-meetup-template-v6`) that is never published. Al
 | Timezone | `UTC` |
 | Currency | `USD` |
 | Plugins | `pretix_discourse_auth` is enabled; provisioning preserves other enabled plugins |
-| Default Item | `RSVP` — price `0.00`, `active: True`, `admission: True` |
+| Default Item | `RSVP` — price `0.00`, `active: True`, `admission: True`, `generate_tickets: True` |
 | Default Quota | `Capacity` — size `100`, linked to RSVP item |
 
 ### 3.4 Naming Conventions
@@ -247,9 +263,9 @@ The read-only `tools.environment.generate_invite_city_map` command reads the com
 
 #### Read-only Setup Diagnostics (`tools.environment.check_setup`)
 
-Run `uv run python -m tools.environment.check_setup` to inspect local credentials, Pretix and Forum API access, managed resources, and template configuration. It checks `gundalow`'s Forum identity and whether a usable primary email is set, without displaying the email. It does not check organizer-group membership; Forum admins manage that externally, and the provisioning command checks the named organizer's membership in both `meetup-all-organizers` and the city's `meetup-organisers-{city}` group.
+Run `uv run python -m tools.environment.check_setup` to inspect local credentials, Pretix and Forum API access, managed resources, and template configuration. It checks that the Forum API identity is available and not suspended or silenced. It does not check organizer-group membership; Forum admins manage that externally, and the provisioning command checks the named organizer's membership in both `meetup-all-organizers` and the city's `meetup-organisers-{city}` group.
 
-The Pretix `GET teams` endpoint is permission-gated by `organizer.teams:write`, so a successful request verifies that permission for the configured API token. The Admin API identity endpoint may omit email, so the checker reads `u/gundalow/emails.json` as `gundalow` and reports only whether a usable primary email is set. Pretix requires email in the signed DiscourseConnect identity payload at login. Required write permissions that cannot be established without mutation are listed by name as `MANUAL`: `organizer.settings.general:write`, `organizer.events:create`, `event.settings.general:write`, and `event.items:write`. Forum write access is also `MANUAL`; the checker never probes write endpoints.
+The Pretix `GET teams` endpoint is permission-gated by `organizer.teams:write`, so a successful request verifies that permission for the configured API token. The checker does not validate an individual staff member's email; each staff member's Pretix control-panel account is created by their own Forum SSO login. Required write permissions that cannot be established without mutation are listed by name as `MANUAL`: `organizer.settings.general:write`, `organizer.events:create`, `event.settings.general:write`, and `event.items:write`. Forum write access is also `MANUAL`; the checker never probes write endpoints.
 
 Pretix teams do not require Pretix-managed 2FA. Privileged SSO logins require Forum 2FA through the signed DiscourseConnect assertion, independently of Pretix team settings.
 
@@ -310,7 +326,7 @@ uv run python -m tools.events.create_event --forum-topic https://forum.ansible.c
 
 `--apply` still requires an interactive `y` confirmation. The command requires Forum, Pretix, and Luma credentials. Before reading the Forum source, it verifies the Pretix template exists, has the `pretix_discourse_auth` plugin, and requires Forum SSO checkout. It then validates the HTTPS Forum topic URL, exactly one Event block, required name/start/end/timezone attributes, timezone/DST rules, matching topic title and first H2, non-placeholder CFP, registered city, positive capacity, organizer membership in both `meetup-all-organizers` and the city's `meetup-organisers-{city}` group, opening-post authorship, city team, and Luma calendar scope before writing. The agenda is not validated while the Forum post is in draft. The draft may be in any category; the plan reports its category ID and Events-tree membership. The provisioning flow uses Events-tree membership to set Luma visibility and does not probe anonymous public readability; a public Sandbox topic remains a draft/test topic. Luma stays hidden until the topic is in Events or one of its subcategories. Independent Forum checks appear together under Passed, Failed, and Skipped headings; failed checks show the actual (`Got`) and required (`Expected`) values on separate lines.
 
-Pretix is matched by the Forum URL stored in event metadata so retries can recover after a partial run. The command clones the configured template using Pretix's `clone_from` query parameter, sets the local schedule and capacity, publishes the registration page, and grants the city team the configured order/check-in permissions. The template enables `pretix_discourse_auth` and sets `pretix_discourse_auth_require_checkout_sso=true`; new public shop and widget orders require Forum sign-in before checkout. It suppresses invoice-address collection and requires attendee name fields, while leaving Pretix's current name-field format unchanged. A Forum-first `--apply` rerun reconciles those checkout settings on the matching existing event in place, along with its name, schedule, timezone, and plugin list. The command then creates or reconciles the matching Luma event with `registration_open: false`. In this Forum-first flow, Luma `visibility` is `private` while the topic is outside the Events category tree, even if that category is publicly readable; it becomes `public` when the topic is in Events or a descendant. This lets the direct Luma link be reviewed from a public Sandbox topic without listing the event publicly. Luma remains an information/discovery page; RSVP stays in Pretix. The top and bottom of each Luma description link directly to Pretix for RSVP and the Forum post for updates and discussion. Forum Markdown heading lines in the Luma description are converted to bold text so headings remain visible in Luma's renderer. The command writes both URLs to hidden Forum metadata and adds the visible Pretix RSVP and Luma links to the Forum post. It does not generate social-share copy or composer links.
+Pretix is matched by the Forum URL stored in event metadata so retries can recover after a partial run. The command clones the configured template, sets the schedule and capacity, publishes the event, and grants the city team order/check-in permissions. Checkout requires Forum SSO, redirects directly to checkout, skips invoice-address collection, and requires attendee names. The command reconciles the per-event success page, RSVP item, and email attachment settings, plus event name, schedule, timezone, and plugin list. Email content and PDF plugin/provider activation remain manual; see Section 3.3. It writes the Pretix and Luma links to Forum metadata and the opening post. Luma stays private while the Forum topic is outside the Events category tree and becomes public when the topic enters Events or a descendant. Luma registration remains closed, and RSVP stays in Pretix.
 
 If a write fails, stop and inspect the printed error and service state before retrying. Pretix can be recovered through its Forum backlink, and Luma can be recovered through its Forum URL in the description. Never create a second event manually before checking those links.
 
@@ -602,7 +618,7 @@ GitHub Actions uses `astral-sh/setup-uv` to select Python 3.13, then runs `uv sy
 
 The Pretix public shop and embedded widget require an Ansible Forum sign-in before order placement for events cloned from the current Meetup template. Pretix redirects attendees through DiscourseConnect and returns them to the selected event with the cart intact. The plugin creates or retrieves the Pretix customer from the stable Forum user ID and binds that customer to the cart and order. Pretix checks sign-in server-side before confirming an order; a Pretix password login alone does not satisfy the requirement. Invalid, cancelled, expired, and replayed callbacks fail closed.
 
-After sign-in, checkout shows the event name, required editable attendee name fields in the format configured by Pretix, and the RSVP action. There is no email confirmation, payment, invoice-address, or copy-answers step. The attendee receives a confirmation email with a QR code and ICS calendar attachment. Organizer-issued Pretix admin/API orders remain administrative actions and do not use public checkout enforcement.
+After sign-in, checkout shows the event name, required editable attendee name fields in the format configured by Pretix, and the RSVP action. There is no email confirmation, payment, invoice-address, or copy-answers step. The attendee receives a confirmation email with a PDF ticket and an `.ics` calendar attachment. The `.ics` is a point-in-time attachment; for automatic date/time updates, attendees can subscribe to the Pretix event's `/ical/` URL, with refresh timing determined by their calendar app. Organizer-issued Pretix admin/API orders remain administrative actions and do not use public checkout enforcement.
 
 **Name Behavior:**
 - Pre-populated from the DiscourseConnect `name` field during sign-in.

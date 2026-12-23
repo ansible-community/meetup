@@ -18,7 +18,7 @@ These terms are used consistently throughout this document.
 | **Privileged user** | A user with an exact `meetup-organisers-[a-z]+` claim, membership in a city organiser team, membership in the Pretix team `Ansible Meetup Staff`, or Pretix `is_staff=true`. DiscourseConnect must attest that the required 2FA challenge succeeded before Pretix creates the session. |
 | **Enrichment** | A server-to-server call from pretix to Discourse's Admin API to retrieve security metadata (silenced, suspended status) not available in the SSO payload. |
 | **RTBF** | Right To Be Forgotten. Refers to a Discourse user whose account has been anonymized. Discourse replaces the email with `{username}@anonymized.invalid`, changes the username to `anon{digits}`, and destroys all auth records. |
-| **Pretix staff** | A Pretix account whose `is_staff` permission is granted by Pretix administrator configuration. The provisioner creates accounts for the plugin's bootstrap allowlist, but a Pretix administrator must set this flag manually. |
+| **Pretix staff** | A Pretix account whose `is_staff` permission is granted by Pretix administrator configuration. The plugin creates or retrieves the account on successful SSO login, but a Pretix administrator must set this flag manually. |
 | **Organiser group** | A Discourse group whose name fully matches `^meetup-organisers-([a-z]+)$`. Only this exact shape grants city-scoped team access. |
 | **Managed team** | A Pretix Team named `Ansible Meetup Organisers - {City}`. The tooling provisioner creates and reconciles teams; the auth plugin only manages user membership. |
 | **Staff team** | The Pretix-only team `Ansible Meetup Staff`. The provisioner creates it with access to all meetup events; Pretix admins alone manage its members. No Forum group maps to it. |
@@ -50,7 +50,7 @@ When an operator clicks "Log in with Discourse," they are redirected to Discours
 
 ### Core value proposition
 
-Any eligible Forum user can authenticate for public checkout. Only users with an exact city organiser group claim receive membership in the matching Pretix team and its event permissions. Site-admin access remains controlled by Pretix administrators. The provisioner can create initial control-panel accounts for its configured Forum usernames, but does not grant `is_staff`. Public attendee checkout creates a Pretix customer account, separate from the control-panel Pretix user account.
+Any eligible Forum user can authenticate for public checkout and sign into the Pretix control panel through Forum SSO. The first successful control-panel SSO login creates or retrieves the linked Pretix user account. Only users with an exact city organiser group claim receive membership in the matching Pretix team and its event permissions. Site-admin access remains controlled by Pretix administrators. Public attendee checkout creates a Pretix customer account, separate from the control-panel Pretix user account.
 
 ### Trust model
 
@@ -60,7 +60,7 @@ Discourse is the **provider** and **source of truth** for:
 - Moderation status (silenced, suspended)
 - 2FA challenge completion (via DiscourseConnect's signed `confirmed_2fa` assertion)
 
-Pretix is the **consumer**. It accepts any valid Forum identity as an attendee, uses exact organiser claims only for city-team membership, and uses the Admin API for moderation status. The provisioner creates control-panel accounts for the explicit bootstrap username allowlist; Pretix administrators set or revoke `is_staff`. The plugin does not use Forum groups or SSO to grant or revoke `is_staff`.
+Pretix is the **consumer**. It accepts any valid Forum identity as an attendee, uses exact organiser claims only for city-team membership, and uses the Admin API for moderation status. Successful control-panel SSO creates or retrieves the linked Pretix user; Pretix administrators set or revoke `is_staff`. The plugin does not use Forum groups or SSO to grant or revoke `is_staff`.
 
 ---
 
@@ -120,7 +120,7 @@ Extract from the strictly base64-decoded and query-parsed payload. Duplicate par
 | `groups`         | No       | Comma-separated string            | Exact organiser group claims only |
 | `confirmed_2fa` | Required for privileged users | `"true"` only after the DiscourseConnect challenge succeeds | Positive 2FA assertion |
 
-The Discourse `admin` flag and all Forum staff groups are ignored. The provisioner uses `BOOTSTRAP_ADMIN_USERNAMES` to create or retrieve the corresponding Pretix control-panel accounts. A Pretix site administrator must set `is_staff` manually.
+The Discourse `admin` flag and all Forum staff groups are ignored. The plugin creates or retrieves the corresponding Pretix control-panel account on the user's first successful SSO login. A Pretix site administrator must set `is_staff` manually.
 
 If `external_id` or `email` is missing/empty, reject.
 
@@ -128,7 +128,7 @@ If `external_id` or `email` is missing/empty, reject.
 - Ignore all group claims except names fully matching `^meetup-organisers-([a-z]+)$`; malformed names using the organiser prefix reject the callback.
 - The city slug must contain lowercase ASCII letters only; hyphens, spaces, and numbers are not accepted.
 - Resolve the slug dynamically against existing city teams named `Ansible Meetup Organisers - {city}` within the configured Pretix organizer. The prefix must match exactly. Normalize the display-name suffix with Unicode NFKD, discard every character except ASCII letters, then lowercase; the result must equal the claimed slug. For example, `New York` resolves to `newyork` and `São Paulo` to `saopaulo`. If a suffix starts with the branding prefix `Ansible `, also try it without that prefix to support the `Ansible Benelux` team and `meetup-organisers-benelux` group. Require exactly one match, including across normalization collisions; missing or ambiguous teams reject the callback before user provisioning.
-- A user is privileged when they have a valid exact city claim, belong to the bootstrap-admin username allowlist, already belong to a city organiser team or `Ansible Meetup Staff`, or already have `is_staff=true`. The Forum cannot grant staff-team membership.
+- A user is privileged when they have a valid exact city claim, already belong to a city organiser team or `Ansible Meetup Staff`, or already have `is_staff=true`. The Forum cannot grant staff-team membership.
 
 #### Step 7: Positive 2FA assertion
 
@@ -192,7 +192,7 @@ Before creating or updating a pretix user, resolve every claimed organiser group
 
 #### Step 12: Pretix staff permission ownership
 
-The auth plugin never reads a Forum staff group and never writes `User.is_staff`. Its authenticated bootstrap API endpoint creates or retrieves SSO-linked Pretix user accounts for the `BOOTSTRAP_ADMIN_USERNAMES` constant and returns each account's current `is_staff` value. A Pretix site administrator enables or revokes site-wide access through the Pretix user editor. The standard `/api/v1/me` endpoint only reports `is_staff` for the authenticated user.
+The auth plugin never reads a Forum staff group and never writes `User.is_staff`. The Meetup provisioner does not call the plugin's optional `discourse/bootstrap-users/` API endpoint. In the normal workflow, successful Forum SSO creates or retrieves the linked control-panel account. A Pretix site administrator enables or revokes site-wide access through the Pretix user editor. The standard `/api/v1/me` endpoint only reports `is_staff` for the authenticated user.
 
 
 #### Step 13: Team sync (within a database transaction)
@@ -684,7 +684,7 @@ All design decisions are resolved. No open questions remain.
 
 ### Q1: Pretix staff permissions — DECIDED
 
-The plugin's `BOOTSTRAP_ADMIN_USERNAMES` constant identifies which accounts the provisioner creates or retrieves through the plugin's authenticated API endpoint. Pretix administrators manually grant and revoke `is_staff` and manage membership of the Pretix-only `Ansible Meetup Staff` team. The plugin does not consume Forum staff groups or inspect Discourse's `admin` flag. Members of the staff team must pass DiscourseConnect's signed 2FA assertion. Keep a break-glass administrator available before enabling the SSO backend.
+The plugin's optional `BOOTSTRAP_ADMIN_USERNAMES` endpoint can pre-create linked accounts, but Meetup provisioning does not call it. In the normal workflow, staff create their Pretix account by signing in through Forum SSO. Pretix administrators manually grant and revoke `is_staff` and manage membership of the Pretix-only `Ansible Meetup Staff` team. The plugin does not consume Forum staff groups or inspect Discourse's `admin` flag. Members of the staff team must pass DiscourseConnect's signed 2FA assertion. Keep a break-glass administrator available before enabling the SSO backend.
 
 ---
 
@@ -755,7 +755,7 @@ These items require human decisions or actions before the plugin can be deployed
 ### 9.3 Verification steps
 
 - [ ] Confirm the "Log in with Discourse" button appears on the pretix login page. If it doesn't, check `pretix.log` for ERROR-level config validation messages.
-- [ ] Confirm the bootstrap username allowlist is current, Pretix admins can grant or revoke `is_staff`, and only Pretix admins manage membership in `Ansible Meetup Staff`.
+- [ ] Confirm staff create Pretix control-panel accounts by signing in through Forum SSO, Pretix admins can grant or revoke `is_staff`, and only Pretix admins manage membership in `Ansible Meetup Staff`.
 - [ ] Test login with a user in `meetup-organisers-london` — verify team membership.
 - [ ] Test a matching organiser group without a Pretix team — login must fail before user provisioning.
 - [ ] Test a privileged response without `confirmed_2fa=true` — login must be rejected.
@@ -772,7 +772,7 @@ These are security tradeoffs the operator should understand and accept:
 
 1. **Fail-secure posture:** If the Discourse Admin API is unreachable (network issues, Discourse downtime, API key rotation), **all logins are blocked**. This is by design — security over availability. The break-glass local admin account provides emergency access. If this tradeoff is unacceptable, the code must be modified.
 
-2. **Pretix staff ownership:** Pretix administrators alone grant or revoke `is_staff`. The bootstrap endpoint creates linked accounts but does not grant site-admin status. Forum group claims never grant or revoke it.
+2. **Pretix staff ownership:** Pretix administrators alone grant or revoke `is_staff`. SSO creates linked accounts but does not grant site-admin status. Forum group claims never grant or revoke it.
 
 3. **Email conflict lockout:** If a user changes their Discourse email to one already claimed by another pretix user on a different auth backend, they are locked out (`EmailAddressTakenError`). This is a pretix limitation — the email update is hardcoded and cannot be skipped by the plugin. Resolution requires admin intervention.
 

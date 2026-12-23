@@ -130,10 +130,12 @@ uv run python -m tools.environment.provision_environment --pretix
 
 The command reads `PRETIX_API_TOKEN` from the environment. It does not require
 `DISCOURSE_API_KEY` and does not run the Forum provisioning phase. It does
-modify the local organizer, teams, and template; it is not a dry run. Review
-the output for successful reconciliation and the bootstrap account's Pretix
-user ID and `is_staff` state. HTTP 403 responses usually mean the token/team
-permissions or all-events access are incomplete. See the [tooling
+modify the local organizer, teams, and template; it is not a dry run. It does
+not create Pretix control-panel users. A test user creates a linked Pretix
+account on their first successful Forum SSO login; use an existing local
+Pretix administrator to grant `is_staff` if required. HTTP 403 responses
+usually mean the token/team permissions or all-events access are incomplete.
+See the [tooling
 specification](../../reference/tooling-specification.md) for the scopes used
 by the full provisioning phase.
 

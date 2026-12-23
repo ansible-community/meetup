@@ -18,16 +18,16 @@ Use this procedure when installing or reconciling the shared Forum and Pretix se
    uv run python -m tools.environment.check_setup
    ```
 
-   The checker verifies `organizer.teams:write` through Pretix's permission-gated team-list endpoint. It lists other required Pretix write permissions by name as `MANUAL`, because verifying them would require a write request. Forum write access is also `MANUAL`. Plugin installation/configuration, Pretix bootstrap-user state, worker restart state, and live end-to-end behavior require operator verification. It checks that `gundalow` has a usable primary Forum email, but never displays the address.
+   The checker verifies `organizer.teams:write` through Pretix's permission-gated team-list endpoint. It lists other required Pretix write permissions by name as `MANUAL`, because verifying them would require a write request. Forum write access is also `MANUAL`. Plugin installation/configuration, SSO staff-account access, worker restart state, and live end-to-end behavior require operator verification.
 4. Run the environment provisioner from the repository root:
 
    ```console
    uv run python -m tools.environment.provision_environment --pretix --forum
    ```
-5. Review output and verify the Forum groups, both city invite links, and categories, plus Pretix teams/template before creating events. The template enables the `pretix_discourse_auth` plugin and requires Forum SSO for public checkout; this event-level setting is inherited by future clones and covers all products.
+5. Review output and verify the Forum groups, both city invite links, and categories, plus Pretix teams/template before creating events. The template enables the `pretix_discourse_auth` plugin and requires Forum SSO for public checkout; this event-level setting is inherited by future clones and covers all products. Manually enable **PDF ticket output** for the template under **Settings → Plugins**, then enable its provider under **Settings → Tickets → Download formats**. Check that the default layout contains a ticket-secret QR/barcode for Pretix Device check-in. Provisioning does not manage PDF plugin/provider activation. Apply those steps separately to existing events; template changes affect future clones only.
 6. Record and resolve any reported API errors; do not announce an event until the environment is reconciled.
 
-Provisioning reconciles named Forum groups, invite links, categories, Pretix teams, organizer settings, and the event template. It corrects template SSO setting drift on each run. It does not change existing Meetup events. City invite links add new Forum users to the matching `meetup-attendee-{slug}` group, allow up to 5,000 redemptions, and expire on 2030-01-01. Review the [authentication specification](../reference/pretix-discourse-auth-specification.md) before changing access behavior.
+Provisioning reconciles named Forum groups, invite links, categories, Pretix teams, organizer settings, and the event template. It corrects template SSO setting drift on each run. It does not create Pretix control-panel users or change existing Meetup events. The `PRETIX_API_TOKEN` is used to reconcile Pretix resources; staff create their own linked accounts by signing in through Forum SSO. City invite links add new Forum users to the matching `meetup-attendee-{slug}` group, allow up to 5,000 redemptions, and expire on 2030-01-01. Review the [authentication specification](../reference/pretix-discourse-auth-specification.md) before changing access behavior.
 
 For Meetup Pro migration and World Map invites, provisioning reconciles distinct invite links and tracking groups. Meetup Pro links add users to the matching `meetup-attendee-{slug}` group and `meetup-migrated-attendees`; World Map links add users to `meetup-attendee-{slug}` and the staff-only `meetup-worldmap` group. Both tracking groups are staff-only, have no public admission, membership requests, automatic email-domain membership, or group owners. They receive membership through their source-specific invite links, which allow up to 5,000 redemptions and expire on 2035-05-01.
 
@@ -57,26 +57,16 @@ uv run python -m tools.environment.generate_invite_city_map
 
 The read-only command validates the complete pending invite list and both registered invite sources for every active city before printing the map. Paste the output into the [Forum theme common JavaScript editor](https://forum.ansible.com/admin/customize/themes/20/common/js/edit).
 
-## Bootstrap Pretix control-panel access
+## Pretix SSO staff accounts
 
-The provisioner creates or retrieves Pretix control-panel accounts for the Forum usernames in the auth plugin's `BOOTSTRAP_ADMIN_USERNAMES` constant. It uses a plugin API endpoint because Pretix's standard API does not expose user creation. The provisioned accounts are linked to stable Forum user IDs and can sign in with Forum SSO. This is separate from the Pretix customer account created for ticket checkout.
+The Pretix provisioner does not create control-panel users. Each staff member creates their own Pretix account by signing in through Forum SSO. The plugin links that account to the stable Forum user ID. This is separate from the Pretix customer account used for ticket checkout.
 
-### Local development and bootstrap accounts
+1. Have `admin@localhost` create a Pretix API token for `PRETIX_API_TOKEN` and store it in the authorized credential store. The token is for provisioning organizer settings, teams, metadata, and the event template; it does not create staff accounts. Use a token with only the permissions required by the [tooling specification](../reference/tooling-specification.md).
+2. Run `uv run python -m tools.environment.provision_environment --pretix` from the Meetup repository root. The Forum SSO plugin, its Forum API configuration, and `organizer = ansible-meetups` in Pretix's `[discourse_auth]` settings must already be configured. The organizer and city teams must exist before organizer accounts sign in. Restart Pretix after changing `pretix.cfg`.
+3. Have each staff member sign in to Pretix through Forum SSO. The first successful login creates the linked control-panel account.
+4. Using `admin@localhost`, grant **Is site admin** (`is_staff`) to people who need site-wide Pretix administration. For staff who only need access to Meetup events, add them to **Ansible Meetup Staff** instead. Pretix admins manage these permissions; Forum groups do not grant site-wide access. Privileged SSO logins must satisfy the Forum 2FA challenge.
 
-Local Pretix source setup, installing and configuring the auth plugin, creating a local provisioning API token, and running `uv run python -m tools.environment.provision_environment --pretix` are documented in the [Pretix and auth-plugin development guide](contributing/pretix-discourse-auth.md). The local token has broad permissions for organizer and event reconciliation; use it only against a disposable local/test Pretix instance. Production provisioning uses separately authorized credentials.
-
-### Grant site-admin access to a Forum SSO user
-
-Pretix `is_staff` is a site-wide administrator permission. The provisioner creates or retrieves accounts in `BOOTSTRAP_ADMIN_USERNAMES` and reports each account's current site-admin state. It does **not** set `is_staff`; an existing Pretix site administrator must edit each account and enable **Is site admin**. Forum groups and the bootstrap allowlist do not grant this permission. After an account is made a site administrator, it must complete Forum 2FA when signing in.
-
-Install the auth plugin and configure its Forum API connection in Pretix's `pretix.cfg` before running the provisioner. Before users sign in with SSO, also set `organizer = ansible-meetups` in `[discourse_auth]`, matching the Pretix organizer slug used by the tooling. The plugin uses this organizer to resolve `meetup-organisers-{city}` Forum groups to Pretix city teams during SSO login. The organizer and matching city teams must already be provisioned. Plugin settings are loaded at process startup, so restart Pretix after changing `pretix.cfg`. See the [auth configuration reference](../reference/pretix-discourse-auth-specification.md#44-configuration).
-
-1. Confirm the Forum username is in `BOOTSTRAP_ADMIN_USERNAMES` in the installed plugin. The list is code-managed; changing it requires deploying the plugin change and restarting Pretix.
-2. Run `uv run python -m tools.environment.provision_environment --pretix` from the Meetup repository root using the authorized production team API token with the permissions required for the complete Pretix phase in the [tooling specification](../reference/tooling-specification.md). The bootstrap-users endpoint alone accepts the `Ansible Meetup Staff` team token or a token with `organizer.teams:write` or template `event.settings.general:write`; those narrower team tokens may fail earlier in the complete reconciliation. The plugin endpoint creates or retrieves each allowlisted Pretix control-panel account and reports its Pretix user ID and current `is_staff` value.
-3. Using your existing Pretix site-admin account, open **Users** (normally `/control/users/`), find the account, and enable **Is site admin** (`is_staff`). Run the Pretix phase again to confirm the reported value is enabled.
-4. Have the new administrator sign in with Forum SSO. DiscourseConnect must confirm that the current Forum login completed 2FA. The plugin's `organizer` setting and matching city team must be configured before this login can succeed for a user with an organiser group claim.
-
-If the Pretix installation does not yet have any working local site-admin account, first create a break-glass account in the Pretix server checkout and its configured Python environment with `python manage.py createsuperuser`. Keep its credentials in the authorized operator credential store. Use a different email from the Forum identity that will use SSO.
+Keep `admin@localhost` as the local break-glass Pretix administrator and store its credentials securely. It is the recovery path if Forum SSO or the Forum API is unavailable.
 
 If the SSO callback reports an email conflict, an existing Pretix account already uses the Forum email under another authentication backend. The plugin deliberately refuses to link that account by email alone. Do not create a duplicate Pretix user or try to change the backend manually; use an authorized Pretix site administrator to resolve the conflict before retrying SSO.
 
@@ -84,7 +74,7 @@ If the SSO callback reports an email conflict, an existing Pretix account alread
 
 The provisioner creates the Pretix team **Ansible Meetup Staff** with permissions for all events in the Meetup organizer. It does not add team members, and this team has no organizer-level permissions. A Pretix site administrator can add an already-created SSO account to this team in the Pretix organizer's team settings. Team members must complete Forum 2FA when signing in. Use `is_staff` only when the person needs site-wide Pretix administration, not just access to Meetup event data.
 
-City organizer access is separate: the provisioner creates each city's scoped Pretix team, and the auth plugin adds or removes membership from the matching team when a user with the corresponding `meetup-organisers-{city}` Forum group signs in. Apart from the initial accounts in `BOOTSTRAP_ADMIN_USERNAMES`, the provisioner does not create Pretix users or populate Forum groups. See [adding a city](adding-a-city.md) and [managing organisers](managing-organisers.md) for city-specific setup.
+City organizer access is separate: the provisioner creates each city's scoped Pretix team, and the auth plugin adds or removes membership from the matching team when a user with the corresponding `meetup-organisers-{city}` Forum group signs in. The provisioner does not create Pretix users or populate Forum groups. See [adding a city](adding-a-city.md) and [managing organisers](managing-organisers.md) for city-specific setup.
 
 The provisioner sets `require_2fa=false` on the Pretix staff and city organiser teams. Pretix-managed 2FA is not required; privileged SSO logins are protected by Forum 2FA through DiscourseConnect.
 

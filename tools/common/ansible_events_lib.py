@@ -117,8 +117,30 @@ LUMA_MAX_PAGES = 1_000
 TEMPLATE_SLUG = "ansible-meetup-template-v6"
 PRETIX_DISCOURSE_AUTH_PLUGIN = "pretix_discourse_auth"
 PRETIX_CHECKOUT_SSO_SETTING = "pretix_discourse_auth_require_checkout_sso"
+PRETIX_DIRECT_CHECKOUT_SETTING = "redirect_to_checkout_directly"
+PRETIX_GENERATE_TICKETS_SETTING = "generate_tickets"
+PRETIX_MEETUP_EVENT_SETTINGS: dict[str, Any] = {
+    "max_items_per_order": 1,
+    "invoice_address_asked": False,
+    "attendee_names_asked": True,
+    "attendee_names_required": True,
+    PRETIX_DIRECT_CHECKOUT_SETTING: True,
+    "attendee_emails_asked": False,
+    "order_email_asked_twice": False,
+    "ticket_download": True,
+    "mail_attach_tickets": True,
+    "mail_attach_ical": True,
+    "payment_term_last": None,
+}
 DEFAULT_ITEM_NAME = "RSVP"
 DEFAULT_ITEM_PRICE = "0.00"
+PRETIX_DEFAULT_ITEM_SETTINGS: dict[str, Any] = {
+    "name": {"en": DEFAULT_ITEM_NAME},
+    "default_price": DEFAULT_ITEM_PRICE,
+    "active": True,
+    "admission": True,
+    PRETIX_GENERATE_TICKETS_SETTING: True,
+}
 DEFAULT_QUOTA_NAME = "Capacity"
 ORGANISER_PERMISSIONS: list[str] = [
     "event.orders:read",
