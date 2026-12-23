@@ -14,13 +14,15 @@ from tools.common.ansible_events_lib import (
     ANSIBLE_PRIMARY_COLOR,
     CODE_OF_CONDUCT_URL,
     DEFAULT_ITEM_NAME,
-    DEFAULT_ITEM_PRICE,
     DEFAULT_QUOTA_NAME,
     DISCOURSE_URL,
     EVENTS_FORUM_URL,
     ORGANISER_PERMISSIONS,
     ORGANIZER_SLUG,
+    INVITE_API_USERNAME,
     PRETIX_CHECKOUT_SSO_SETTING,
+    PRETIX_DEFAULT_ITEM_SETTINGS,
+    PRETIX_MEETUP_EVENT_SETTINGS,
     PRIVACY_POLICY_URL,
     STAFF_TEAM_NAME,
     TEMPLATE_SLUG,
@@ -29,8 +31,6 @@ from tools.common.ansible_events_lib import (
     pretix_list_all,
     pretix_req,
 )
-
-FORUM_USERNAME = "gundalow"
 
 
 @dataclass(frozen=True, slots=True)
@@ -359,13 +359,7 @@ class SetupChecker:
             )
         else:
             expected_settings = {
-                "max_items_per_order": 1,
-                "invoice_address_asked": False,
-                "attendee_names_asked": True,
-                "attendee_names_required": True,
-                "attendee_emails_asked": False,
-                "order_email_asked_twice": False,
-                "payment_term_last": None,
+                **PRETIX_MEETUP_EVENT_SETTINGS,
                 "meta_noindex": True,
                 PRETIX_CHECKOUT_SSO_SETTING: True,
             }
@@ -412,7 +406,7 @@ class SetupChecker:
         self._compare(
             "Pretix template RSVP item",
             items_target,
-            {"name": {"en": DEFAULT_ITEM_NAME}, "default_price": DEFAULT_ITEM_PRICE, "active": True, "admission": True},
+            PRETIX_DEFAULT_ITEM_SETTINGS,
             item,
             "Run the Pretix environment provisioner to reconcile the RSVP item.",
         )
@@ -498,8 +492,8 @@ class SetupChecker:
                     break
                 page += 1
             self.forum_groups = groups
-            profile_target = f"GET u/{FORUM_USERNAME}.json"
-            profile_response = discourse_req("GET", f"u/{FORUM_USERNAME}.json")
+            profile_target = f"GET u/{INVITE_API_USERNAME}.json"
+            profile_response = discourse_req("GET", f"u/{INVITE_API_USERNAME}.json")
             profile = profile_response.get("user")
             profile_id = profile.get("id") if isinstance(profile, dict) else None
             if (
@@ -507,7 +501,7 @@ class SetupChecker:
                 or not isinstance(profile_id, int)
                 or isinstance(profile_id, bool)
                 or profile_id < 1
-                or str(profile.get("username", "")).casefold() != FORUM_USERNAME.casefold()
+                or str(profile.get("username", "")).casefold() != INVITE_API_USERNAME.casefold()
             ):
                 raise ApiError("invalid forum profile")
             self.forum_user = profile
@@ -515,11 +509,11 @@ class SetupChecker:
                 "PASS",
                 "Forum API access and user profile",
                 profile_target,
-                f"Forum API responded and {FORUM_USERNAME} profile resolved to user ID {profile['id']}.",
+                f"Forum API responded and {INVITE_API_USERNAME} profile resolved to user ID {profile['id']}.",
                 "None.",
             )
         except Exception as exc:
-            target = f"GET groups.json and u/{FORUM_USERNAME}.json"
+            target = f"GET groups.json and u/{INVITE_API_USERNAME}.json"
             self.add(
                 "FAIL",
                 "Forum API access and user profile",
@@ -542,23 +536,24 @@ class SetupChecker:
         except Exception as exc:
             self.add(
                 "FAIL",
-                f"Forum Admin API identity: {FORUM_USERNAME}",
+                f"Forum Admin API identity: {INVITE_API_USERNAME}",
                 target,
                 self.sanitized_api_failure("Forum", target, exc),
-                "Check that the configured Forum API identity can read Admin API user records.",
+                "Check that the Forum API identity can read Admin API user records.",
             )
             return
         # Discourse returns the Admin API account as the top-level object.
         record = response
         self.forum_admin_user = record
         username_matches = (
-            record.get("id") == external_id and str(record.get("username", "")).casefold() == FORUM_USERNAME.casefold()
+            record.get("id") == external_id
+            and str(record.get("username", "")).casefold() == INVITE_API_USERNAME.casefold()
         )
         safe_status = not bool(record.get("suspended_till")) and not bool(record.get("silenced_till"))
         if username_matches and safe_status:
             self.add(
                 "PASS",
-                f"Forum Admin API identity: {FORUM_USERNAME}",
+                f"Forum Admin API identity: {INVITE_API_USERNAME}",
                 target,
                 "Forum ID and username match, and account is not suspended or silenced.",
                 "None.",
@@ -571,55 +566,10 @@ class SetupChecker:
                 issues.append("account suspended or silenced")
             self.add(
                 "FAIL",
-                f"Forum Admin API identity: {FORUM_USERNAME}",
+                f"Forum Admin API identity: {INVITE_API_USERNAME}",
                 target,
                 "; ".join(issues),
                 "Review the Forum account in the Admin interface.",
-            )
-        if username_matches:
-            self._check_forum_user_email()
-
-    def _check_forum_user_email(self) -> None:
-        """Check that the Forum user has a usable primary email without exposing it."""
-        target = f"GET u/{FORUM_USERNAME}/emails.json (Api-Username: {FORUM_USERNAME})"
-        try:
-            # The email endpoint applies per-user visibility rules. Read as the
-            # account being checked, just as that user sees their own settings.
-            response = discourse_req("GET", f"u/{FORUM_USERNAME}/emails.json", run_as=FORUM_USERNAME)
-        except Exception as exc:
-            self.add(
-                "MANUAL",
-                f"Forum account email set: {FORUM_USERNAME}",
-                target,
-                self.sanitized_api_failure("Forum", target, exc),
-                f"Check that the global API key can make requests as {FORUM_USERNAME} and rerun.",
-            )
-            return
-
-        email = response.get("email")
-        if not isinstance(email, str):
-            self.add(
-                "MANUAL",
-                f"Forum account email set: {FORUM_USERNAME}",
-                target,
-                "The email endpoint did not return a primary email field; no address was displayed.",
-                "Verify email status in the Forum Admin interface or confirm API access to the email endpoint.",
-            )
-        elif email.strip() and not email.casefold().endswith("@anonymized.invalid"):
-            self.add(
-                "PASS",
-                f"Forum account email set: {FORUM_USERNAME}",
-                target,
-                "A usable primary email is set; the address was not displayed.",
-                "None.",
-            )
-        else:
-            self.add(
-                "FAIL",
-                f"Forum account email set: {FORUM_USERNAME}",
-                target,
-                "No usable primary email is set; the address was not displayed.",
-                "Review the account email in the Forum Admin interface.",
             )
 
     def _check_forum_city_groups(self) -> None:
@@ -664,15 +614,20 @@ class SetupChecker:
                 "Confirm the expected plugin version is installed and enabled in Pretix.",
             ),
             (
+                "Pretix PDF ticket output",
+                "Enable PDF ticket output under Settings → Plugins and Settings → Tickets → Download formats "
+                "on the template and existing events; verify the QR code layout.",
+            ),
+            (
                 "Pretix server-side auth configuration",
                 "Review [discourse_auth] configuration, including Forum URL, SSO secret, API key/username, "
                 "organizer slug, and timeout. Do not copy secrets into reports.",
             ),
             ("Pretix workers restarted", "Confirm Pretix workers restarted after plugin or pretix.cfg changes."),
             (
-                "Pretix bootstrap account state",
-                f"Verify {FORUM_USERNAME}'s Pretix user is linked to the Forum user ID and has the required "
-                "is_staff value in the Pretix Users interface.",
+                "Pretix SSO staff account state",
+                "After staff sign in through Forum SSO, verify their linked Pretix users and grant is_staff only "
+                "when site-wide administration is needed.",
             ),
             (
                 "Pretix API permission: organizer.settings.general:write",

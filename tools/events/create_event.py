@@ -17,13 +17,15 @@ from tools.common.ansible_events_lib import (
     CODE_OF_CONDUCT_URL,
     CITY_SLUG_RE,
     DEFAULT_ITEM_NAME,
-    DEFAULT_ITEM_PRICE,
     DEFAULT_QUOTA_NAME,
     DISCOURSE_URL,
     ORGANISER_PERMISSIONS,
     ORGANIZER_SLUG,
     MONTH_SLUGS,
     PRETIX_CHECKOUT_SSO_SETTING,
+    PRETIX_DIRECT_CHECKOUT_SETTING,
+    PRETIX_DEFAULT_ITEM_SETTINGS,
+    PRETIX_MEETUP_EVENT_SETTINGS,
     PRETIX_DISCOURSE_AUTH_PLUGIN,
     PRETIX_URL,
     CITIES,
@@ -43,6 +45,10 @@ from tools.common.ansible_events_lib import (
 
 EVENT_METADATA_PREFIX = "<!-- meetup-event-meta:v1 "
 EVENT_METADATA_SUFFIX = " -->"
+FORUM_WELCOME_URL = "https://forum.ansible.com/t/welcome-to-the-ansible-community/5"
+FORUM_HELP_URL = "https://forum.ansible.com/c/help/6/none"
+FORUM_PROJECT_UPDATES_URL = "https://forum.ansible.com/c/project/7"
+FORUM_BULLHORN_URL = "https://forum.ansible.com/c/news/bullhorn/17"
 VALIDATION_VALUE_MAX_LENGTH = 240
 EVENT_BLOCK_RE = re.compile(r"\[event\b(?P<attrs>[^\]]*)\].*?\[/event\]", re.IGNORECASE | re.DOTALL)
 EVENT_ATTR_RE = re.compile(r"([\w-]+)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\]]+))")
@@ -731,9 +737,9 @@ def _pretix_event_matches_forum(topic_url: str) -> list[dict[str, Any]]:
 
 
 def _preflight_pretix_template() -> None:
-    """Require the clone source to enforce Forum SSO before provisioning an event."""
+    """Require the clone source to keep the attendee checkout flow configured."""
     logger.info(
-        "preflight status=checking service=pretix permission=template_checkout_sso template=%s",
+        "preflight status=checking service=pretix permission=template_checkout_settings template=%s",
         TEMPLATE_SLUG,
     )
     template = pretix_req("GET", f"events/{TEMPLATE_SLUG}")
@@ -751,8 +757,13 @@ def _preflight_pretix_template() -> None:
             f"Pretix template {TEMPLATE_SLUG!r} does not require Forum SSO checkout; "
             "run the Pretix environment provisioner before creating events"
         )
+    if settings.get(PRETIX_DIRECT_CHECKOUT_SETTING) is not True:
+        raise ApiError(
+            f"Pretix template {TEMPLATE_SLUG!r} does not redirect directly to checkout after adding a product; "
+            "run the Pretix environment provisioner before creating events"
+        )
     logger.info(
-        "preflight status=pass service=pretix permission=template_checkout_sso template=%s",
+        "preflight status=pass service=pretix permission=template_checkout_settings template=%s",
         TEMPLATE_SLUG,
     )
 
@@ -837,17 +848,26 @@ def _reconcile_pretix_event(source: dict[str, Any], event_slug: str) -> None:
 
     from tools.environment.provision_environment import reconcile_pretix_event_settings
 
+    event_date = source["start"]
+    success_text = (
+        f"Thanks for registering! We’re happy you’re coming. See you at **{source['name']}** on **{event_date.day} "
+        f"{event_date.strftime('%B %Y')}**.\n\n"
+        f"- **Join in:** [Reply to the event post]({source['url']}). What would you like to learn about Ansible?\n"
+        "- **Would you like to speak?** We need meetup speakers. Share an Ansible tip, demo, or short talk. Reply to "
+        "the post with your idea.\n"
+        f"- **Invite others:** [Share the event post]({source['url']}).\n\n"
+        "New to the Ansible Forum?\n\n"
+        f"- [Read the welcome post]({FORUM_WELCOME_URL})\n"
+        f"- [Get help with Ansible]({FORUM_HELP_URL})\n"
+        f"- [Follow Ansible project updates]({FORUM_PROJECT_UPDATES_URL})\n"
+        f"- [Read the Bullhorn newsletter]({FORUM_BULLHORN_URL})"
+    )
     reconcile_pretix_event_settings(
         event_slug,
         {
-            "max_items_per_order": 1,
-            "invoice_address_asked": False,
-            "attendee_names_asked": True,
-            "attendee_names_required": True,
-            "attendee_emails_asked": False,
-            "order_email_asked_twice": False,
-            "payment_term_last": None,
+            **PRETIX_MEETUP_EVENT_SETTINGS,
             PRETIX_CHECKOUT_SSO_SETTING: True,
+            "checkout_success_text": {"en": success_text},
         },
     )
 
@@ -919,12 +939,7 @@ def _provision_pretix_from_forum(source: dict[str, Any]) -> str:
             item = pretix_req(
                 "POST",
                 f"events/{final_slug}/items",
-                {
-                    "name": {"en": DEFAULT_ITEM_NAME},
-                    "default_price": DEFAULT_ITEM_PRICE,
-                    "active": True,
-                    "admission": True,
-                },
+                PRETIX_DEFAULT_ITEM_SETTINGS,
             )
             item_id = item.get("id") if isinstance(item, dict) else None
         if not isinstance(item_id, int) or isinstance(item_id, bool):
@@ -934,6 +949,26 @@ def _provision_pretix_from_forum(source: dict[str, Any]) -> str:
             f"events/{final_slug}/quotas",
             {"name": DEFAULT_QUOTA_NAME, "size": capacity, "items": [item_id]},
         )
+
+    # Explicitly enable ticket generation for the RSVP product, so that the
+    # enabled PDF output can include the ticket-secret QR code used at check-in.
+    items = pretix_list_all(f"events/{final_slug}/items")
+    rsvp_items = [
+        item for item in items if isinstance(item.get("name"), dict) and item["name"].get("en") == DEFAULT_ITEM_NAME
+    ]
+    if len(rsvp_items) != 1:
+        raise ApiError(f"Pretix event {final_slug!r} must have exactly one {DEFAULT_ITEM_NAME!r} item")
+    item_id = rsvp_items[0].get("id")
+    if not isinstance(item_id, int) or isinstance(item_id, bool):
+        raise ApiError(f"Pretix event {final_slug!r} RSVP item has an invalid ID")
+    from tools.environment.provision_environment import reconcile_pretix_mapping
+
+    reconcile_pretix_mapping(
+        f"events/{final_slug}/items/{item_id}",
+        f"Pretix event {final_slug} RSVP item",
+        PRETIX_DEFAULT_ITEM_SETTINGS,
+        rsvp_items[0],
+    )
 
     pretix_req("PATCH", f"events/{final_slug}", {"live": True})
 

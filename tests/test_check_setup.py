@@ -81,7 +81,7 @@ def test_missing_or_duplicate_meta_property_fails(
     assert "found" in checker.results[0].detail
 
 
-def test_forum_identity_city_mapping_and_email_check(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_forum_identity_and_city_mapping(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[tuple[str, str]] = []
 
     def request(method: str, endpoint: str, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
@@ -94,8 +94,6 @@ def test_forum_identity_city_mapping_and_email_check(monkeypatch: pytest.MonkeyP
             return {"user": {"id": 42, "username": "gundalow"}}
         if endpoint == "admin/users/42.json":
             return {"id": 42, "username": "gundalow", "email": "gundalow@example.com"}
-        if endpoint == "u/gundalow/emails.json":
-            return {"email": "gundalow@example.com"}
         raise AssertionError(f"Unexpected endpoint: {endpoint}")
 
     monkeypatch.setattr(check_setup, "discourse_req", request)
@@ -112,7 +110,8 @@ def test_forum_identity_city_mapping_and_email_check(monkeypatch: pytest.MonkeyP
     for city in CITIES:
         assert actual[f"Forum/Pretix mapping: {city.city}"] == "PASS"
         assert f"Forum group membership: {city.organiser_group}" not in actual
-    assert actual["Forum account email set: gundalow"] == "PASS"
+    assert not any("email" in name.casefold() for name in actual)
+    assert all(endpoint != "u/gundalow/emails.json" for _method, endpoint in calls)
     assert calls and all(method == "GET" for method, _endpoint in calls)
 
 
@@ -140,18 +139,14 @@ def test_forum_identity_mismatch_fails_without_checking_city_membership(monkeypa
     assert not any(name.startswith("Forum group membership:") for name in actual)
 
 
-def test_admin_user_check_does_not_require_email_from_discourse_admin_endpoint(
+def test_admin_user_check_does_not_read_email(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    responses = {
-        "admin/users/42.json": {"id": 42, "username": "gundalow"},
-        "u/gundalow/emails.json": {"email": "private@example.com"},
-    }
-    calls: list[tuple[str, str, str | None]] = []
+    calls: list[str] = []
 
-    def request(_method: str, endpoint: str, **kwargs: Any) -> dict[str, Any]:
-        calls.append((endpoint, kwargs.get("run_as")))
-        return responses[endpoint]
+    def request(_method: str, endpoint: str, **_kwargs: Any) -> dict[str, Any]:
+        calls.append(endpoint)
+        return {"id": 42, "username": "gundalow"}
 
     monkeypatch.setattr(
         check_setup,
@@ -164,27 +159,7 @@ def test_admin_user_check_does_not_require_email_from_discourse_admin_endpoint(
     checker._check_forum_user_admin_record()
 
     assert checker.results[0].status == "PASS"
-    assert "email" not in checker.results[0].detail.casefold()
-    email_result = checker.results[1]
-    assert email_result.status == "PASS"
-    assert "private@example.com" not in email_result.detail
-    assert "set" in email_result.detail
-    assert calls == [("admin/users/42.json", None), ("u/gundalow/emails.json", "gundalow")]
-
-
-@pytest.mark.parametrize("email", ["", "  ", "removed@anonymized.invalid"])
-def test_forum_email_check_fails_for_missing_or_anonymized_primary_email(
-    monkeypatch: pytest.MonkeyPatch, email: str
-) -> None:
-    monkeypatch.setattr(check_setup, "discourse_req", lambda *_args, **_kwargs: {"email": email})
-    checker = check_setup.SetupChecker()
-
-    checker._check_forum_user_email()
-
-    assert checker.results[0].status == "FAIL"
-    if email:
-        assert email not in checker.results[0].detail
-    assert "not displayed" in checker.results[0].detail
+    assert calls == ["admin/users/42.json"]
 
 
 def test_api_failures_are_sanitized_and_do_not_stop_other_manual_results(
@@ -202,6 +177,7 @@ def test_api_failures_are_sanitized_and_do_not_stop_other_manual_results(
 
     assert checker.results[0].status == "FAIL"
     assert "super-secret-value" not in checker.results[0].detail
+    assert any(result.name == "Pretix PDF ticket output" for result in checker.results)
     assert all(result.status == "MANUAL" for result in checker.results[1:])
     assert any("Pretix auth plugin installed" in result.name for result in checker.results)
 

@@ -23,7 +23,6 @@ from tools.common.ansible_events_lib import (
     EVENT_SLUG_RE,
     CODE_OF_CONDUCT_URL,
     DEFAULT_ITEM_NAME,
-    DEFAULT_ITEM_PRICE,
     DEFAULT_QUOTA_NAME,
     DISCOURSE_PARENT_CATEGORY_ID,
     EVENTS_FORUM_URL,
@@ -37,7 +36,9 @@ from tools.common.ansible_events_lib import (
     ORGANISERS_GROUP_PREFIX,
     ORGANISER_PERMISSIONS,
     PRETIX_CHECKOUT_SSO_SETTING,
+    PRETIX_DEFAULT_ITEM_SETTINGS,
     PRETIX_DISCOURSE_AUTH_PLUGIN,
+    PRETIX_MEETUP_EVENT_SETTINGS,
     STAFF_TEAM_NAME,
     GROUP_VISIBILITY_OWNERS_ONLY,
     GROUP_VISIBILITY_STAFF_ONLY,
@@ -80,9 +81,6 @@ def log_detail(message: str, *args: Any) -> None:
 def log_check(message: str, *args: Any) -> None:
     """Log an individual field check nested under its resource."""
     logger.info("%s  " + message, " " * _LOG_INDENT, *args)
-
-
-BOOTSTRAP_USERS_ENDPOINT = "discourse/bootstrap-users/"
 
 
 @dataclass(slots=True)
@@ -705,12 +703,7 @@ def reconcile_template_ticket() -> int:
             item_matches.append(item)
     if len(item_matches) > 1:
         raise ApiError(f"Pretix template has multiple items named {DEFAULT_ITEM_NAME!r}")
-    item_desired = {
-        "name": {"en": DEFAULT_ITEM_NAME},
-        "default_price": DEFAULT_ITEM_PRICE,
-        "active": True,
-        "admission": True,
-    }
+    item_desired = PRETIX_DEFAULT_ITEM_SETTINGS
     if item_matches:
         item = item_matches[0]
         item_id = item.get("id")
@@ -793,13 +786,7 @@ def reconcile_pretix_template(events: list[dict[str, Any]]) -> None:
     reconcile_pretix_event_settings(
         TEMPLATE_SLUG,
         {
-            "max_items_per_order": 1,
-            "invoice_address_asked": False,
-            "attendee_names_asked": True,
-            "attendee_names_required": True,
-            "attendee_emails_asked": False,
-            "order_email_asked_twice": False,
-            "payment_term_last": None,
+            **PRETIX_MEETUP_EVENT_SETTINGS,
             "meta_noindex": True,
         },
     )
@@ -1266,41 +1253,6 @@ def reconcile_pretix() -> None:
     set_log_scope("Global")
     log_detail("Reconciling Pretix template...")
     reconcile_pretix_template(all_events)
-
-    logger.info("Provisioning initial Pretix SSO accounts...")
-    accounts = pretix_req("POST", BOOTSTRAP_USERS_ENDPOINT).get("accounts")
-    if (
-        not isinstance(accounts, list)
-        or not accounts
-        or any(
-            not isinstance(account, dict)
-            or not isinstance(account.get("forum_username"), str)
-            or not isinstance(account.get("pretix_user_id"), int)
-            or isinstance(account.get("pretix_user_id"), bool)
-            or not isinstance(account.get("is_staff"), bool)
-            for account in accounts
-        )
-    ):
-        raise ApiError("Pretix bootstrap account response is missing a valid accounts list")
-    for account in accounts:
-        logger.info(
-            "Ensured Pretix SSO account for Forum user %s (Pretix user ID %d)",
-            account["forum_username"],
-            account["pretix_user_id"],
-        )
-        logger.info(
-            "Pretix site-admin access for %s (is_staff): %s",
-            account["forum_username"],
-            "enabled" if account["is_staff"] else "not enabled",
-        )
-    accounts_without_site_admin = [account["forum_username"] for account in accounts if not account["is_staff"]]
-    if accounts_without_site_admin:
-        logger.warning(
-            "Enable Is site admin in Pretix Users for: %s",
-            ", ".join(accounts_without_site_admin),
-        )
-    else:
-        logger.info("All bootstrap accounts have Pretix site-admin access enabled.")
 
 
 def reconcile_forum() -> None:
