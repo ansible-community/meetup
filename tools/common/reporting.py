@@ -418,6 +418,11 @@ def render_html_report(
     .metric-card {{ background: #f8f9fa; border: 1px solid #d5d8dc; border-radius: .5rem; padding: .9rem 1rem; }}
     .metric-label {{ color: #4b5563; font-size: .85rem; margin: 0; }}
     .metric-value {{ font-size: 1.6rem; font-weight: 650; line-height: 1.2; margin: .25rem 0 0; }}
+    .metric-breakdown {{ display: grid; gap: .5rem;
+                         grid-template-columns: repeat(3, minmax(0, 1fr)); margin-top: .35rem; }}
+    .metric-breakdown-item {{ display: flex; flex-direction: column; min-width: 0; }}
+    .metric-breakdown-label {{ color: #4b5563; font-size: .85rem; }}
+    .metric-breakdown-value {{ font-size: 1.6rem; font-weight: 650; line-height: 1.2; }}
     .metric-note, .graph-note {{ color: #4b5563; font-size: .85rem; margin: .25rem 0 0; }}
     .progress-graph {{ margin-top: 1.5rem; }}
     .graph-controls {{ align-items: center; display: flex; flex-wrap: wrap;

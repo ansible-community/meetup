@@ -40,6 +40,7 @@ def test_progress_overview_labels_coverage_as_registered_cities() -> None:
     overview = generate_all.progress_overview_html(
         organiser_coverage=(7, len(CITIES)),
         member_coverage=(15, len(CITIES)),
+        attendee_group_members=24,
         migrated_members=0,
         events=[],
         timeline_available=False,
@@ -49,8 +50,39 @@ def test_progress_overview_labels_coverage_as_registered_cities() -> None:
 
     assert "Cities with 1+ organiser" in overview
     assert "Cities with attendee group members" in overview
+    assert "Members in attendee groups" in overview
+    assert "24" in overview
+    assert "Sum across meetup-attendee-* groups" in overview
+    assert '<span class="metric-breakdown-label">Day</span>' in overview
+    assert '<strong class="metric-breakdown-value">N/A</strong>' in overview
+    assert '<span class="metric-breakdown-label">Week</span>' in overview
+    assert '<span class="metric-breakdown-label">Month</span>' in overview
+    assert overview.count('<p class="metric-label">Meetup Pro redeemers</p>') == 1
     assert "of registered cities" in overview
     assert "Meetup Pro source groups" not in overview
+
+
+def test_progress_overview_shows_redeemer_period_labels_and_values_in_columns() -> None:
+    overview = generate_all.progress_overview_html(
+        organiser_coverage=(7, len(CITIES)),
+        member_coverage=(15, len(CITIES)),
+        attendee_group_members=24,
+        migrated_members=3,
+        events=[],
+        timeline_available=True,
+        timeline_issue=None,
+        generated_at=dt.datetime(2026, 12, 5, tzinfo=dt.UTC),
+    )
+
+    assert (
+        '<span class="metric-breakdown-label">Day</span><strong class="metric-breakdown-value">0</strong>' in overview
+    )
+    assert (
+        '<span class="metric-breakdown-label">Week</span><strong class="metric-breakdown-value">0</strong>' in overview
+    )
+    assert (
+        '<span class="metric-breakdown-label">Month</span><strong class="metric-breakdown-value">0</strong>' in overview
+    )
 
 
 def test_luma_contact_growth_chart_uses_shared_daily_graph_legend_styles() -> None:
@@ -905,6 +937,76 @@ def test_meetup_group_rows_match_registry_names_and_skip_non_city_groups() -> No
     assert "Ansible Virtual Meetups" not in rows_by_name
 
 
+def test_pretix_event_report_joins_orders_to_forum_sso_without_customer_pii(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+
+    def pretix_list(endpoint: str) -> list[dict[str, object]]:
+        calls.append(endpoint)
+        if endpoint == "events":
+            return [
+                {
+                    "slug": "london-december",
+                    "name": "Ansible London Meetup",
+                    "date_from": "2026-12-21T01:00:00Z",
+                    "timezone": "America/New_York",
+                    "meta_data": {"forum_topic_url": "https://forum.ansible.com/t/london-meetup/123"},
+                }
+            ]
+        if endpoint == "customers":
+            return [{"identifier": "customer-1", "external_identifier": "forum:42"}]
+        if endpoint == "events/london-december/orders":
+            return [
+                {"code": "ORDER1", "status": "p", "customer": "customer-1"},
+                {"code": "ORDER2", "status": "n", "customer": "customer-1"},
+                {"code": "ORDER3", "status": "c", "customer": "customer-1"},
+            ]
+        raise AssertionError(endpoint)
+
+    monkeypatch.setattr(generate_all, "pretix_list_all", pretix_list)
+    monkeypatch.setattr(
+        generate_all,
+        "discourse_categories",
+        lambda **_kwargs: [{"id": 8, "name": "Events"}, {"id": 22, "name": "London"}],
+    )
+    monkeypatch.setattr(
+        generate_all,
+        "discourse_req",
+        lambda _method, _endpoint: {
+            "category_id": 22,
+            "post_stream": {"posts": [{"custom_fields": {"event": {"luma_url": "https://luma.com/london"}}}]},
+        },
+    )
+    audit = {
+        42: {
+            "username": "alice",
+            "created_at": dt.datetime(2024, 1, 2, tzinfo=dt.UTC),
+            "last_seen_at": dt.datetime(2026, 12, 1, tzinfo=dt.UTC),
+        }
+    }
+    summary, sections = generate_all.pretix_event_report_data(
+        audit,
+        [
+            {"user_id": 42, "group_name": "meetup-attendee-london"},
+            {"user_id": 42, "group_name": "meetup-organisers-london"},
+        ],
+        {},
+    )
+    assert summary[0]["Event Date"] == "2026-12-20"
+    assert summary[0]["RSVP count (from Pretix)"] == "2"
+    assert summary[0]["Forum post (sub)category"].href == "https://forum.ansible.com/t/london-meetup/123"
+    assert summary[0]["Luma"] == "Private"
+    assert summary[0]["Luma"].href == "https://luma.com/london"
+    assert sections[0].rows == [
+        {
+            "Forum user name (Discourse SSO)": "alice",
+            "Date joined Forum": "2024-01-02",
+            "Date most recent/active": "2026-12-01",
+            "Meetup groups": ["meetup-attendee-london", "meetup-organisers-london"],
+        }
+    ]
+    assert calls == ["events", "customers", "events/london-december/orders"]
+
+
 def test_generate_all_collects_before_writing_and_uses_shared_timestamp(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -974,6 +1076,8 @@ def test_generate_all_collects_before_writing_and_uses_shared_timestamp(
         },
     )
     monkeypatch.setattr(generate_all, "list_discourse_groups", lambda: [{"name": "groups"}])
+    monkeypatch.setattr(generate_all, "pretix_list_all", lambda endpoint: [])
+    monkeypatch.setattr(generate_all, "discourse_categories", lambda **_kwargs: [])
     monkeypatch.setattr(
         generate_all,
         "build_organiser_report",
@@ -1062,6 +1166,8 @@ def test_generate_all_collects_before_writing_and_uses_shared_timestamp(
     assert 'href="#organiser-security-status-review"' in content
     assert "Organiser security and status review" in content
     assert 'href="#migrated-attendees"' in content
+    assert 'href="#pretix-events"' in content
+    assert "Pretix events" in content
     assert 'href="#world-map-tracking-group"' in content
     assert 'href="#attendee-groups"' in content
     assert "Attendee groups and badges" in content
@@ -1165,6 +1271,8 @@ def test_generate_all_api_failure_does_not_write_partial_reports(
     ]
     monkeypatch.setattr(luma, "collect_report_data", lambda: {"status": "unavailable"})
     monkeypatch.setattr(generate_all, "list_discourse_groups", lambda: [{"name": "groups"}])
+    monkeypatch.setattr(generate_all, "pretix_list_all", lambda endpoint: [])
+    monkeypatch.setattr(generate_all, "discourse_categories", lambda **_kwargs: [])
     monkeypatch.setattr(
         generate_all,
         "run_data_explorer_query",

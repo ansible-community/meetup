@@ -114,6 +114,10 @@ event cities. Keep each registry section sorted by region, country, and city.
 
 `pretix_req` and `discourse_req` return `dict[str, Any]` for JSON responses and `{}` for successful empty responses. Network errors, non-success status codes, invalid JSON, and non-object JSON raise `ApiError`; they are never represented as `None` or `False`. The CLI boundary catches `ApiError`, reports a concise failure, and exits non-zero. `check_event_exists` checks the paginated organizer event inventory visible to the configured API token; it does not use detail lookups, which can return 403 for either missing or inaccessible events.
 
+### Combined community report
+
+`tools.reports.generate_all` requires Forum and Pretix API access. It lists Pretix events linked through `meta_data.forum_topic_url`, follows pagination for customer and order inventories, and reports paid or pending orders as RSVPs (one order per RSVP). Per-event attendee rows map Pretix customer `external_identifier` values in the `forum:{user_id}` format to Forum users. The report uses Forum profile dates and current meetup group memberships, and does not render attendee email, name, or order identifiers. RSVP-to-attendance and event-driven membership changes are not inferred; those require check-in records and a retained baseline.
+
 ### 3.3 Master Template
 
 A hidden Pretix event (`ansible-meetup-template-v6`) that is never published. All new meetup events are cloned from it via the Pretix API's `clone_from` parameter.
