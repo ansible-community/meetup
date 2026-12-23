@@ -7,9 +7,11 @@ import argparse
 import datetime as dt
 import html
 import json
+import re
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from tools.common.cities import CITIES, MEETUP_PRO_NON_CITY_GROUPS, normalize_city_name
 from tools.common.ansible_events_lib import (
@@ -17,8 +19,15 @@ from tools.common.ansible_events_lib import (
     MIGRATED_GROUP_NAME,
     WORLD_MAP_GROUP_NAME,
     ORGANIZERS_GROUP_RE,
+    DISCOURSE_PARENT_CATEGORY_ID,
     logger,
     pre_flight_checks,
+    ApiError,
+    PRETIX_URL,
+    ORGANIZER_SLUG,
+    pretix_list_all,
+    discourse_categories,
+    discourse_req,
 )
 from tools.common.reporting import (
     ReportLink,
@@ -88,6 +97,19 @@ INVITE_FIELDNAMES = [
     "Unique redemptions",
 ]
 COMBINED_ATTENDEE_FIELDNAMES = [*ATTENDEE_FIELDNAMES, *BADGE_AWARD_FIELDNAMES]
+PRETIX_EVENT_FIELDNAMES = [
+    "Event name",
+    "Event Date",
+    "Forum post (sub)category",
+    "Luma",
+    "RSVP count (from Pretix)",
+]
+PRETIX_ATTENDEE_FIELDNAMES = [
+    "Forum user name (Discourse SSO)",
+    "Date joined Forum",
+    "Date most recent/active",
+    "Meetup groups",
+]
 GRAPH_SOURCES = (
     ("meetup_pro", MEETUP_PRO_INVITE_SOURCE, "meetup-pro"),
     ("world_map", WORLD_MAP_INVITE_SOURCE, "world-map"),
@@ -432,6 +454,7 @@ def progress_overview_html(
     *,
     organiser_coverage: tuple[int, int],
     member_coverage: tuple[int, int],
+    attendee_group_members: int,
     migrated_members: int,
     events: list[InviteRedemptionEvent],
     timeline_available: bool,
@@ -462,7 +485,28 @@ def progress_overview_html(
     )
 
     def period_value(label: str) -> str:
-        return str(period_counts[label]) if timeline_available else "Unavailable"
+        return str(period_counts[label]) if timeline_available else "N/A"
+
+    redeemer_periods = (
+        ("Day", "today", "UTC calendar day"),
+        ("Week", "this week", "Monday to today, UTC"),
+        ("Month", "this month", "UTC calendar month"),
+    )
+    redeemer_card = (
+        '<article class="metric-card">'
+        '<p class="metric-label">Meetup Pro redeemers</p>'
+        '<div class="metric-breakdown" role="group" '
+        'aria-label="Day, week, and month Meetup Pro redeemer counts">'
+        + "".join(
+            '<div class="metric-breakdown-item" '
+            f'aria-label="{label}: {html.escape(period_value(key))}, {html.escape(description)}">'
+            f'<span class="metric-breakdown-label">{label}</span>'
+            f'<strong class="metric-breakdown-value">{html.escape(period_value(key))}</strong>'
+            "</div>"
+            for label, key, description in redeemer_periods
+        )
+        + "</div></article>"
+    )
 
     metric_cards = "".join(
         [
@@ -472,10 +516,13 @@ def progress_overview_html(
                 member_group_value,
                 "Forum attendee groups with members · of registered cities",
             ),
+            metric_card(
+                "Members in attendee groups",
+                str(attendee_group_members),
+                "Sum across meetup-attendee-* groups · members in multiple groups count once per group",
+            ),
             metric_card("Migrated members", str(migrated_members), "current group members"),
-            metric_card("Meetup Pro redeemers · today", period_value("today"), "UTC calendar day"),
-            metric_card("Meetup Pro redeemers · this week", period_value("this week"), "Monday to today · UTC"),
-            metric_card("Meetup Pro redeemers · this month", period_value("this month"), "UTC calendar month"),
+            redeemer_card,
         ]
     )
     if timeline_available:
@@ -635,6 +682,201 @@ def meetup_group_rows(
     )
 
 
+def pretix_event_report_data(
+    user_audit_by_id: dict[int, dict[str, Any]],
+    membership_rows: list[dict[str, Any]],
+    luma_report: dict[str, Any],
+) -> tuple[list[ReportRow], list[ReportSection]]:
+    """Build Pretix event summary and Forum-linked attendee tables without reading customer PII."""
+    events = pretix_list_all("events")
+    customers = pretix_list_all("customers")
+    forum_id_by_customer: dict[str, int] = {}
+    for customer in customers:
+        customer_id = customer.get("identifier")
+        external_id = customer.get("external_identifier")
+        match = re.fullmatch(r"forum:(\d+)", external_id) if isinstance(external_id, str) else None
+        if isinstance(customer_id, str) and match:
+            forum_id_by_customer[customer_id] = int(match.group(1))
+
+    meetup_groups_by_user: dict[int, set[str]] = {}
+    for row in membership_rows:
+        user_id = row.get("user_id")
+        group_name = row.get("group_name")
+        if (
+            isinstance(user_id, int)
+            and not isinstance(user_id, bool)
+            and isinstance(group_name, str)
+            and group_name.startswith("meetup-")
+        ):
+            meetup_groups_by_user.setdefault(user_id, set()).add(group_name)
+
+    categories = discourse_categories()
+    category_name_by_id = {
+        category["id"]: category["name"]
+        for category in categories
+        if isinstance(category.get("id"), int) and isinstance(category.get("name"), str)
+    }
+    children_by_parent: dict[int, set[int]] = {}
+    for category in categories:
+        category_id = category.get("id")
+        parent_id = category.get("parent_category_id")
+        if isinstance(category_id, int) and isinstance(parent_id, int):
+            children_by_parent.setdefault(parent_id, set()).add(category_id)
+    event_category_ids = {DISCOURSE_PARENT_CATEGORY_ID}
+    pending_category_ids = [DISCOURSE_PARENT_CATEGORY_ID]
+    while pending_category_ids:
+        for child_id in children_by_parent.get(pending_category_ids.pop(), set()):
+            if child_id not in event_category_ids:
+                event_category_ids.add(child_id)
+                pending_category_ids.append(child_id)
+
+    luma_events = luma_report.get("calendar_events")
+    luma_references = luma_events.get("event_references") if isinstance(luma_events, dict) else None
+    luma_by_name = (
+        {
+            event["name"].casefold(): event
+            for event in luma_references
+            if isinstance(event, dict) and isinstance(event.get("name"), str)
+        }
+        if isinstance(luma_references, list)
+        else {}
+    )
+    summary_rows: list[ReportRow] = []
+    sections: list[ReportSection] = []
+    profile_cache: dict[int, dict[str, Any]] = {}
+    for event in events:
+        slug = event.get("slug")
+        metadata = event.get("meta_data")
+        topic_url = metadata.get("forum_topic_url") if isinstance(metadata, dict) else None
+        if not isinstance(slug, str) or not slug or not isinstance(topic_url, str):
+            continue
+        parsed_topic = urlparse(topic_url)
+        if parsed_topic.netloc.casefold() != "forum.ansible.com" or parsed_topic.scheme != "https":
+            raise ApiError(f"Pretix event {slug!r} has an invalid Forum topic URL")
+        topic_match = re.search(r"/(?:t/[^/]+/)?(\d+)/?$", parsed_topic.path)
+        if not topic_match:
+            raise ApiError(f"Pretix event {slug!r} has an invalid Forum topic URL")
+        topic = discourse_req("GET", f"t/{topic_match.group(1)}.json")
+        category_id = topic.get("category_id")
+        category_name = category_name_by_id.get(category_id, "Unknown category")
+        post_stream = topic.get("post_stream")
+        posts = post_stream.get("posts") if isinstance(post_stream, dict) else None
+        first_post = next((post for post in posts if isinstance(post, dict)), {}) if isinstance(posts, list) else {}
+        luma_url = None
+        for source in (topic, first_post):
+            custom_fields = source.get("custom_fields")
+            event_fields = custom_fields.get("event") if isinstance(custom_fields, dict) else None
+            candidate = event_fields.get("luma_url") if isinstance(event_fields, dict) else None
+            if isinstance(candidate, str):
+                luma_url = candidate
+                break
+        first_post_raw = first_post.get("raw")
+        if not luma_url and isinstance(first_post_raw, str):
+            from tools.events.create_event import parse_event_metadata
+
+            try:
+                raw_luma_url = parse_event_metadata(first_post_raw).get("luma_url")
+            except ApiError:
+                raw_luma_url = None
+            luma_url = raw_luma_url if isinstance(raw_luma_url, str) else None
+        if not luma_url:
+            from tools.events.sync_luma import _linked_luma_url
+
+            luma_url = _linked_luma_url(first_post_raw) if isinstance(first_post_raw, str) else None
+        if not luma_url:
+            topic_title = topic.get("title")
+            linked_luma = luma_by_name.get(topic_title.casefold()) if isinstance(topic_title, str) else None
+            candidate = linked_luma.get("url") if isinstance(linked_luma, dict) else None
+            luma_url = candidate if isinstance(candidate, str) else None
+        if not isinstance(luma_url, str) or not luma_url.startswith("https://luma.com/"):
+            luma_url = ""
+
+        event_orders = pretix_list_all(f"events/{slug}/orders")
+        active_orders = [order for order in event_orders if order.get("status") in {"p", "n"}]
+        event_url = f"{PRETIX_URL.rstrip('/')}/{ORGANIZER_SLUG}/{quote(slug, safe='')}/"
+        event_name = event.get("name")
+        event_name = event_name if isinstance(event_name, str) else slug
+        date_from = event.get("date_from")
+        event_timezone = event.get("timezone")
+        event_start = parse_utc_timestamp(date_from)
+        try:
+            local_timezone = ZoneInfo(event_timezone) if isinstance(event_timezone, str) else None
+        except ZoneInfoNotFoundError:
+            local_timezone = None
+        event_date = (
+            event_start.astimezone(local_timezone).strftime("%Y-%m-%d")
+            if event_start is not None and local_timezone is not None
+            else "Unknown"
+        )
+        visibility = "Public" if category_id in event_category_ids else "Private"
+        summary_rows.append(
+            {
+                "Event name": event_name,
+                "Event Date": event_date,
+                "Forum post (sub)category": ReportLink(category_name, topic_url),
+                "Luma": ReportLink(visibility, luma_url) if luma_url else "Unavailable",
+                "RSVP count (from Pretix)": ReportLink(str(len(active_orders)), event_url),
+            }
+        )
+
+        attendee_ids: set[int] = set()
+        for order in active_orders:
+            customer_id = order.get("customer")
+            forum_id = forum_id_by_customer.get(customer_id) if isinstance(customer_id, str) else None
+            if forum_id is not None:
+                attendee_ids.add(forum_id)
+        attendee_rows: list[ReportRow] = []
+        for user_id in sorted(
+            attendee_ids,
+            key=lambda item: str(user_audit_by_id.get(item, {}).get("username", "")).casefold(),
+        ):
+            audit = user_audit_by_id.get(user_id)
+            profile = audit if isinstance(audit, dict) else profile_cache.get(user_id)
+            if profile is None:
+                profile = discourse_req("GET", f"admin/users/{user_id}.json")
+                profile_cache[user_id] = profile
+            username = profile.get("username")
+            created_at = profile.get("created_at")
+            last_seen_at = profile.get("last_seen_at")
+            created_at = parse_utc_timestamp(created_at) if isinstance(created_at, str) else created_at
+            last_seen_at = parse_utc_timestamp(last_seen_at) if isinstance(last_seen_at, str) else last_seen_at
+            profile_groups = profile.get("groups")
+            live_group_names = (
+                {
+                    item["name"]
+                    for item in profile_groups
+                    if isinstance(item, dict)
+                    and isinstance(item.get("name"), str)
+                    and item["name"].startswith("meetup-")
+                }
+                if isinstance(profile_groups, list)
+                else set()
+            )
+            attendee_rows.append(
+                {
+                    "Forum user name (Discourse SSO)": str(username) if username else f"Forum user {user_id}",
+                    "Date joined Forum": (
+                        created_at.strftime("%Y-%m-%d") if isinstance(created_at, dt.datetime) else "Unknown"
+                    ),
+                    "Date most recent/active": (
+                        last_seen_at.strftime("%Y-%m-%d") if isinstance(last_seen_at, dt.datetime) else "Unknown"
+                    ),
+                    "Meetup groups": sorted(meetup_groups_by_user.get(user_id, live_group_names), key=str.casefold),
+                }
+            )
+        sections.append(
+            ReportSection(
+                event_name,
+                f"pretix-event-{quote(slug, safe='-')}",
+                PRETIX_ATTENDEE_FIELDNAMES,
+                attendee_rows,
+                description=f"{len(attendee_rows)} linked accounts",
+            )
+        )
+    summary_rows.sort(key=lambda row: (str(row["Event Date"]), str(row["Event name"]).casefold()))
+    return summary_rows, sections
+
+
 def generate_all_reports(output_path: Path | None = None) -> Path:
     """Build and write the combined private community audit HTML report."""
     generated_at = dt.datetime.now().astimezone()
@@ -649,6 +891,9 @@ def generate_all_reports(output_path: Path | None = None) -> Path:
     membership_rows = run_data_explorer_query(MEETUP_GROUP_MEMBERSHIP_QUERY_ID, MEMBERSHIP_COLUMNS)
     organiser_review_rows = run_data_explorer_query(MEETUP_ORGANISER_REVIEW_QUERY_ID, REVIEW_COLUMNS)
     user_audit_rows = run_data_explorer_query(MEETUP_USER_AUDIT_QUERY_ID, MEETUP_USER_AUDIT_COLUMNS)
+    pretix_event_rows, pretix_event_sections = pretix_event_report_data(
+        user_audit_by_id(user_audit_rows), membership_rows, luma_report
+    )
     user_audit_by_username = user_audit_for_memberships(membership_rows, user_audit_by_id(user_audit_rows))
     organiser_rows, organiser_security_rows = build_organiser_report(
         membership_rows, organiser_review_rows, user_audit_by_username
@@ -744,6 +989,7 @@ def generate_all_reports(output_path: Path | None = None) -> Path:
         + progress_overview_html(
             organiser_coverage=_city_organiser_coverage(organiser_rows),
             member_coverage=_city_attendee_coverage(attendee_rows),
+            attendee_group_members=sum(len(members_by_group.get(name, set())) for name in attendee_group_list),
             migrated_members=len(members_by_group[MIGRATED_GROUP_NAME]),
             events=invite_report.events,
             timeline_available=invite_report.timeline_available,
@@ -753,7 +999,11 @@ def generate_all_reports(output_path: Path | None = None) -> Path:
         + luma.progress_overview_html(luma_report)
         + "</section>"
     )
-    sections.insert(0, migrated_section)
+    sections[0:0] = [
+        migrated_section,
+        ReportSection("Pretix events", "pretix-events", PRETIX_EVENT_FIELDNAMES, pretix_event_rows),
+        *pretix_event_sections,
+    ]
     content = render_html_report(
         "Community Meetup audit",
         sections,
@@ -790,7 +1040,7 @@ def main() -> None:
         help="HTML output path (default: timestamped tools/output file; also updates community-audit.html)",
     )
     args = parser.parse_args()
-    pre_flight_checks(require_discourse=True, require_pretix=False)
+    pre_flight_checks(require_discourse=True, require_pretix=True)
     generate_all_reports(args.output)
 
 
