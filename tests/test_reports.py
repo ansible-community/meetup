@@ -14,7 +14,97 @@ from tools.common.ansible_events_lib import (
 from tools.common.cities import ARCHIVED_CITIES, CITIES
 from tools.common import reporting
 from tools.meetup_pro import meetup_list_groups
-from tools.reports import audit_attendees, audit_organisers, generate_all, luma
+from tools.reports import audit_attendees, audit_organisers, generate_all, inspect_luma_api, luma
+
+
+def test_luma_event_report_flags_missing_public_map_pin_and_bad_defaults() -> None:
+    report = {
+        "status": "available",
+        "calendar_events": {
+            "event_references": [
+                {
+                    "name": "In person",
+                    "location_type": "offline",
+                    "has_map_pin": False,
+                    "location_visibility": "guests-only",
+                    "has_cover": False,
+                    "visibility": "private",
+                    "registration_open": False,
+                    "show_guest_list": True,
+                    "feedback_enabled": True,
+                },
+                {"name": "Online", "location_type": "zoom", "has_map_pin": False},
+            ]
+        },
+        "calendar_settings": {
+            "tint_color": "#000000",
+            "has_cover": True,
+            "has_social_preview": False,
+            "event_defaults": {
+                "visibility": "public",
+                "show_guest_list": True,
+                "feedback_email": {"enabled": True},
+            },
+        },
+    }
+
+    event_rows = luma._luma_event_report_rows(report)
+    assert "Location: " + reporting.REPORT_ICON_NEGATIVE + " No map pin" in event_rows[0]["Setup checks"]
+    assert "Guest list: " + reporting.REPORT_ICON_NEGATIVE + " Visible" in event_rows[0]["Setup checks"]
+    assert "Location: " + reporting.REPORT_ICON_POSITIVE + " Online" in event_rows[1]["Setup checks"]
+    setup_rows = {row["Setting"]: row["Status"] for row in luma._luma_calendar_setup_rows(report)}
+    assert setup_rows["Tint"].startswith(reporting.REPORT_ICON_NEGATIVE)
+    assert setup_rows["Social preview"] == reporting.REPORT_ICON_NEGATIVE + " Missing"
+    assert setup_rows["Default visibility"].startswith(reporting.REPORT_ICON_NEGATIVE)
+    assert setup_rows["Display mode"].startswith("❓")
+
+
+def test_luma_event_report_keeps_omitted_location_fields_unknown() -> None:
+    rows = luma._luma_event_report_rows(
+        {
+            "status": "available",
+            "calendar_events": {
+                "event_references": [
+                    {"name": "No location fields", "location_type": "offline"},
+                    {"name": "Pin only", "location_type": "offline", "has_map_pin": True},
+                ]
+            },
+        }
+    )
+
+    assert "Location: ❓ Map pin status not returned" in rows[0]["Setup checks"]
+    assert "Location: ❓ Venue visibility not returned" in rows[1]["Setup checks"]
+
+    setup = {row["Setting"]: row["Status"] for row in luma._luma_calendar_setup_rows({"calendar_settings": {}})}
+    assert setup["Calendar location"] == "❓ Not returned"
+    assert setup["Cover image"] == "❓ Not returned"
+
+
+def test_luma_api_event_summary_keeps_location_status_without_coordinates() -> None:
+    summary = inspect_luma_api._public_summary(
+        [
+            {
+                "id": "evt-safe",
+                "name": "Venue event",
+                "coordinate": {"latitude": 51.5, "longitude": -0.1},
+                "geo_address_json": {"city": "London", "address": "Private venue details"},
+                "location_type": "offline",
+                "location_visibility": "public",
+                "cover_url": "https://images.lumacdn.com/event-cover.png",
+                "feedback_email": {"enabled": False},
+            }
+        ],
+        {"coordinate", "geo_address_json", "location_type", "location_visibility"},
+        "events",
+    )
+
+    event = summary["event_references"][0]
+    assert event["has_map_pin"] is True
+    assert event["location_type"] == "offline"
+    assert event["feedback_enabled"] is False
+    assert "coordinate" not in event
+    assert "geo_address_json" not in event
+    assert "Private venue details" not in str(summary)
 
 
 def test_city_coverage_counts_only_active_registry_groups() -> None:

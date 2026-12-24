@@ -107,11 +107,73 @@ DISCOURSE_MAX_PAGES = 1_000
 PRETIX_MAX_PAGES = 1_000
 LUMA_API_BASE_URL = "https://public-api.luma.com"
 LUMA_CALENDAR_URL = "https://luma.com/ansible-community"
+LUMA_CALENDAR_NAME = "Ansible Community"
+LUMA_CALENDAR_DESCRIPTION = "Ansible Community events"
+LUMA_CALENDAR_AVATAR_URL = "https://images.lumacdn.com/uploads/hs/5de7e060-4fad-4529-9019-880dedf2c76c.png"
+LUMA_CALENDAR_TINT_COLOR = "#5bbdbf"
+LUMA_CALENDAR_WEBSITE = "https://forum.ansible.com/"
+LUMA_CALENDAR_YOUTUBE_HANDLE = "AnsibleCommunity"
+LUMA_CALENDAR_EVENT_DEFAULTS: dict[str, Any] = {
+    "visibility": "private",
+    "show_guest_list": False,
+    "feedback_email": {"enabled": False},
+}
+LUMA_EVENT_THEME = "standard"
+LUMA_EVENT_TINT_COLOR = LUMA_CALENDAR_TINT_COLOR
+LUMA_DEFAULT_EVENT_COVER_URL = LUMA_CALENDAR_AVATAR_URL
+LUMA_STANDARD_PAGE_THEME_VALUES = frozenset({"legacy", "standard"})
+LUMA_PAGE_APPEARANCE_RE = re.compile(
+    r'"theme_meta":\{"theme":"(?P<theme>[^"]+)"\}[\s\S]{0,512}?'
+    r'"tint_color":"(?P<tint>#[0-9a-fA-F]{6})"'
+)
+LUMA_PAGE_REQUEST_TIMEOUT_SECONDS = 5
 LUMA_API_REQUEST_TIMEOUT_SECONDS = 20
 LUMA_MIN_REQUEST_INTERVAL_SECONDS = 0.35  # Below the documented 200 requests/minute calendar-key limit.
 LUMA_HTTP_USER_AGENT = "Ansible-Luma-Community-Tools/1.0"
 LUMA_PAGE_SIZE = 100
 LUMA_MAX_PAGES = 1_000
+
+
+def luma_event_page_appearance(url: str) -> dict[str, str] | None:
+    """Read Luma's embedded event-page theme and tint values without authentication."""
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or parsed.hostname not in {"luma.com", "www.luma.com", "lu.ma"}:
+        return None
+    try:
+        response = requests.get(
+            url,
+            headers={"User-Agent": LUMA_HTTP_USER_AGENT},
+            timeout=LUMA_PAGE_REQUEST_TIMEOUT_SECONDS,
+            allow_redirects=False,
+        )
+    except requests.RequestException as exc:
+        logger.warning("Luma event page appearance unavailable (%s)", type(exc).__name__)
+        return None
+    if response.status_code != 200:
+        logger.warning("Luma event page appearance unavailable (HTTP %d)", response.status_code)
+        return None
+    match = LUMA_PAGE_APPEARANCE_RE.search(response.text)
+    if match is None:
+        logger.warning("Luma event page appearance fields were not found")
+        return None
+    return {"theme": match.group("theme"), "tint_color": match.group("tint")}
+
+
+def luma_coordinate_is_valid(coordinate: Any) -> bool:
+    """Return whether a Luma coordinate has valid numeric latitude and longitude."""
+    if not isinstance(coordinate, dict):
+        return False
+    latitude = coordinate.get("latitude")
+    longitude = coordinate.get("longitude")
+    return (
+        isinstance(latitude, (int, float))
+        and not isinstance(latitude, bool)
+        and -90 <= latitude <= 90
+        and isinstance(longitude, (int, float))
+        and not isinstance(longitude, bool)
+        and -180 <= longitude <= 180
+    )
+
 
 # --- Pretix template ---
 TEMPLATE_SLUG = "ansible-meetup-template-v6"

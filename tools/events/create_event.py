@@ -50,6 +50,18 @@ FORUM_HELP_URL = "https://forum.ansible.com/c/help/6/none"
 FORUM_PROJECT_UPDATES_URL = "https://forum.ansible.com/c/project/7"
 FORUM_BULLHORN_URL = "https://forum.ansible.com/c/news/bullhorn/17"
 VALIDATION_VALUE_MAX_LENGTH = 240
+LUMA_MANUAL_CHECKS = (
+    "Per event — location: check the HTML report for a public map pin on in-person events; if flagged, "
+    "open Edit Event → Location, select the correct result in Luma's location picker, and leave Restrict "
+    "Location to Guests off for public venues.",
+    "Per event — display mode: leave it on Auto so each attendee's preference is respected.",
+    "Per event — visibility: review the event and links; publish new events manually when ready. "
+    "Sync preserves existing visibility.",
+    "Per calendar — cover and social preview: the HTML report checks that both images exist; review the "
+    "actual artwork in Calendar Settings → Display (cover) and Sharing (social preview).",
+    "Per event — artwork: the HTML report checks for a cover image; confirm the Ansible logo is used unless "
+    "the event has an approved city-specific logo.",
+)
 EVENT_BLOCK_RE = re.compile(r"\[event\b(?P<attrs>[^\]]*)\].*?\[/event\]", re.IGNORECASE | re.DOTALL)
 EVENT_ATTR_RE = re.compile(r"([\w-]+)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\]]+))")
 
@@ -109,6 +121,13 @@ def _print_validation_checks(title: str, checks: list[tuple[str, bool | None, st
                 print(f"    [{marker}] {name}: {lines[0]}")
                 for line in lines[1:]:
                     print(f"      {line}")
+
+
+def _print_luma_manual_checks() -> None:
+    """Print Luma settings that still require an organizer's UI review."""
+    print("Manual Luma checks:")
+    for check in LUMA_MANUAL_CHECKS:
+        print(f"❓ {check}")
 
 
 def load_forum_event(topic_url: str) -> dict[str, Any]:
@@ -783,6 +802,10 @@ def _update_forum_post(*, post_id: int, raw: str, run_as: str, pretix_url: str, 
     updated = re.sub(r"(?im)^<!--\s*Example after provisioning:.*?-->\s*\n?", "", updated)
     updated = re.sub(r"(?im)^\*\[RSVP link pending\.\.\.\]\*$", f"**[RSVP via Pretix]({pretix_url})**", updated)
     updated = _remove_share_sections(updated)
+    if luma_url is not None:
+        from tools.events.sync_luma import _replace_footer
+
+        updated = _replace_footer(updated, luma_url)
     if updated != raw:
         discourse_req(
             "PUT",
@@ -1105,8 +1128,9 @@ def create_from_forum(topic_url: str, *, apply: bool) -> None:
     print(f"Pretix URL already recorded: {metadata.get('pretix_url') or '(no)'}")
     print(f"Luma URL already recorded: {metadata.get('luma_url') or '(no)'}")
     print("Pretix checkout: Forum SSO required; attendee name fields required; invoice address disabled")
-    print(f"Luma visibility: {'public' if in_events_category else 'private'} (follows Events category release phase)")
+    print("Luma visibility: private (a human publishes it after reviewing the Forum and Pretix links)")
     print("Luma registration: always closed; RSVP is via Pretix")
+    _print_luma_manual_checks()
     if not apply:
         print("Plan only. Review the post, then rerun with --apply.")
         return
@@ -1154,7 +1178,7 @@ def create_from_forum(topic_url: str, *, apply: bool) -> None:
     print("\nEvent resources reconciled and Forum post updated.")
     print(f"Pretix: {pretix_url}")
     print(f"Luma: {luma_url}")
-    print("Luma registration remains closed; its visibility follows whether the Forum topic is in Events.")
+    print("Luma registration remains closed. A human controls when the Luma listing becomes public.")
 
 
 def main() -> None:

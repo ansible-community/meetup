@@ -65,19 +65,17 @@ If any write fails, inspect Pretix and Luma using the Forum backlink before retr
 
 ## 4. Community Team releases the event
 
-Before release, open the Pretix RSVP page, confirm its capacity and event details, follow the RSVP link from the Forum post, and open the unlisted Luma event through its direct link. The top and bottom of the Luma description each link to Pretix for RSVP and the Forum for event updates and discussion. Test links signed out. The private Luma event is hidden from listings while the Forum draft is outside Events; `registration_open=false` keeps Luma registration closed.
+Before release, open the Pretix RSVP page, confirm its capacity and event details, follow the RSVP link from the Forum post, and open the unlisted Luma event through its direct link. The top and bottom of the Luma description each link to Pretix for RSVP and the Forum for event updates and discussion. Test links signed out. The private Luma event is hidden from listings, and `registration_open=false` keeps Luma registration closed.
 
-A Community Team member publishes the Forum post using the appropriate Forum category action only after the Pretix RSVP link has been added and tested. This move is the public release gate and may notify thousands of Forum users. After the post is public, run the Luma sync to make the event public and listed:
+**Per event — location:** For an in-person event, open **Edit Event → Location** and verify that Luma has resolved the full venue address to the correct place and map pin. Correct it with Luma’s location picker if needed; a plain city or unrecognized free-text address may not place the event accurately for map and nearby discovery. Leave **Restrict Location to Guests** off for public venues. Do this before changing the event to Public, since private events are not listed in Luma discovery.
 
-```console
-uv run python -m tools.events.sync_luma --apply --select 12345
-```
+A Community Team member publishes the Forum post using the appropriate Forum category action only after the Pretix RSVP link has been added and tested. This move is the public release gate and may notify thousands of Forum users. The Luma event remains private until a human reviews its page and chooses **Overview → Visibility & Discovery → Change Visibility → Public**. Luma registration remains closed.
 
-Review the plan and confirm. The general sync checks public readability with an unauthenticated request to the Forum topic and is scoped to Events and its subcategories. It does not infer public access from a category ID. If the Forum post is not anonymously readable and has no linked Luma event, the general sync skips it; a linked Luma event is made private if the Forum post becomes unreadable. If public-read status cannot be checked, the sync fails before writes. It checks again before each apply and aborts if public-read status changed after the plan, so rebuild the plan and review it again. After the topic is moved into Events, a rerun changes Luma visibility to public while keeping `registration_open=false`. If this step fails, retry after reviewing the Luma plan; Pretix remains the RSVP route.
+After publication, use the selected Luma sync only when event details need reconciliation. It checks Forum readability before writes, creates new Luma events as private, keeps Luma registration closed, and preserves an existing event’s visibility. It does not publish the event.
 
 ## Promotion
 
-The Forum post carries the event details and Pretix RSVP link. The Luma page gives attendees direct links to RSVP in Pretix and find updates and discussion on the Forum. The tooling does not generate social-share links.
+The Forum post carries the event details and Pretix RSVP link. Its “Also listed on Luma” link includes `?utm_source=forum` so Luma can attribute visits from the Forum. The hidden `luma_url` metadata stays canonical and untagged so sync can match the event reliably. The Luma page gives attendees direct links to RSVP in Pretix and find updates and discussion on the Forum.
 
 See the [tooling specification](../reference/tooling-specification.md) for CLI options, validation rules, and API details.
 
@@ -86,7 +84,7 @@ See the [tooling specification](../reference/tooling-specification.md) for CLI o
 Before the first public event, exercise the workflow with a test topic outside Events and a private Luma event:
 
 - Verify `--draft` only prints Markdown, then manually create a Forum post in any category and check that the provisioning dry run reports its category and phase without rejecting it.
-- Verify Pretix capacity, RSVP, and city-team permissions; verify the Luma event is unlisted while the Forum topic is outside Events (including a public Sandbox topic), its direct link opens signed out, and registration remains closed. After moving the Forum topic into Events, rerun the sync and verify Luma becomes public without opening registration.
+- Verify Pretix capacity, RSVP, and city-team permissions; verify the Luma event is unlisted, its direct link opens signed out, and registration remains closed. Confirm that sync keeps it private; a human can then publish it after review.
 - Confirm the city organiser group allows messages from Everyone and that provisioning reconciles this setting on existing city groups.
 - Confirm the cloned event has the `pretix_discourse_auth` plugin enabled, `pretix_discourse_auth_require_checkout_sso=true`, and `redirect_to_checkout_directly=true`. Direct checkout skips the cart review page after adding the free RSVP; Forum sign-in and required attendee names remain. Confirm the success page has the event's Forum post link, future-speaker invitation, share action, newcomer welcome, and private organiser contact link. The [Forum SSO specification](../reference/pretix-discourse-auth-specification.md) describes the checkout behavior.
 - Confirm PDF output is enabled on the template and cloned event. Preview the ticket and scan its QR code with Pretix Device.

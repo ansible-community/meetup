@@ -34,7 +34,7 @@ jobs:
       - name: Check formatting
         run: uv run ruff format --check tools/ tests/
       - name: Type check
-        run: uv run pyright --verbose tools/
+        run: uv run python -m pyright --verbose tools/
       - name: Build documentation
         run: uvx nox -s build
       - name: Analyze GitHub Actions workflows with zizmor

@@ -29,6 +29,17 @@ from tools.common.ansible_events_lib import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _mock_luma_page_appearance(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tools.events import sync_luma
+
+    monkeypatch.setattr(
+        sync_luma,
+        "_luma_page_appearance",
+        lambda _url: {"theme": "legacy", "tint_color": sync_luma.LUMA_EVENT_TINT_COLOR},
+    )
+
+
 class TestCityInfoSlug:
     def test_lowercase(self) -> None:
         city = CityInfo(region="Europe", country="UK", slug="london", city="London", timezone="Europe/London")
@@ -499,7 +510,7 @@ class TestLumaSync:
             'timezone="America/New_York"]\n[/event]\n\n'
             "[RSVP via Pretix](https://rsvp.ansible.com/ansible-meetups/atlanta-mar-2026/)\n\n"
             "<!-- luma-sync:start -->\n\n"
-            "Also listed on Luma: [View the event](https://luma.com/ansible-baq6)\n\n"
+            "Also listed on Luma: [View the event](https://luma.com/ansible-baq6?utm_source=forum)\n\n"
             "<!-- luma-sync:end -->\n"
         )
         topic = {
@@ -648,10 +659,13 @@ class TestLumaSync:
 
         sync_luma._apply_one(candidate)
 
+        expected_update = sync_luma._create_payload(candidate)
+        expected_update.pop("visibility")
+        expected_update["event_id"] = "evt-123"
         luma_request.assert_called_once_with(
             "POST",
             "/v1/events/update",
-            payload={**sync_luma._create_payload(candidate), "event_id": "evt-123"},
+            payload=expected_update,
         )
         assert luma_request.call_args.kwargs["payload"]["start_at"] == "2026-10-17T23:00:00Z"
         assert luma_request.call_args.kwargs["payload"]["end_at"] == "2026-10-18T01:00:00Z"
@@ -679,12 +693,119 @@ class TestLumaSync:
         assert event.location == "HOBNOB Neighborhood Tavern, 1221 Ashford Crossing, Atlanta, us"
         payload = sync_luma._create_payload(event)
         assert payload["geo_address_json"] == {
-            "type": "manual",
-            "address": "HOBNOB Neighborhood Tavern, 1221 Ashford Crossing, Atlanta, us",
+            "type": "lookup",
+            "query": "HOBNOB Neighborhood Tavern, 1221 Ashford Crossing, Atlanta, us",
         }
         prior_luma_details = {key: value for key, value in payload.items() if key != "geo_address_json"}
         changes = sync_luma._luma_event_changes(event, prior_luma_details)
         assert any(change.startswith("Location:") for change in changes)
+
+    def test_luma_location_keeps_existing_pin_and_flags_missing_pin(self):
+        from tools.events import sync_luma
+
+        event = sync_luma.ForumEvent(
+            topic_id=123,
+            post_id=456,
+            title="Ansible Meetup in London",
+            event_type="meetup",
+            url="https://forum.ansible.com/t/london/123",
+            raw="[RSVP via Pretix](https://rsvp.ansible.com/london/)",
+            start_at=sync_luma.datetime(2027, 3, 12, 18, 0, tzinfo=sync_luma.ZoneInfo("Europe/London")),
+            end_at=None,
+            timezone="Europe/London",
+            location="London Community Hub",
+            recurring=False,
+            can_edit=True,
+            pretix_url="https://rsvp.ansible.com/london/",
+        )
+        details = {
+            **sync_luma._create_payload(event),
+            "geo_address_json": {"type": "google", "address": "London Community Hub", "place_id": "place"},
+            "coordinate": {"latitude": 51.5, "longitude": -0.1},
+        }
+
+        assert not any(change.startswith("Location:") for change in sync_luma._luma_event_changes(event, details))
+        details["coordinate"] = None
+        assert any("map pin missing" in change for change in sync_luma._luma_event_changes(event, details))
+        details["coordinate"] = {"latitude": 51.5, "longitude": -0.1}
+        details["geo_address_json"] = {
+            "type": "google",
+            "address": "HOGENT Campus Schoonmeersen",
+            "full_address": "HOGENT Campus Schoonmeersen, Ghent, Belgium",
+        }
+        event.location = "HOGENT Campus Schoonmeersen, Ghent, Belgium"
+        assert not any(change.startswith("Location:") for change in sync_luma._luma_event_changes(event, details))
+        event.location_json = {"type": "lookup", "query": "London Community Hub"}
+        event.location = None
+        assert sync_luma._forum_event_format_tags(event) == {"in-person"}
+
+    def test_google_place_id_readback_matches_source_and_has_diagnostic_label(self):
+        from tools.events import sync_luma
+
+        event = sync_luma.ForumEvent(
+            topic_id=123,
+            post_id=456,
+            title="Ansible Meetup in London",
+            event_type="meetup",
+            url="https://forum.ansible.com/t/london/123",
+            raw="Event details",
+            start_at=None,
+            end_at=None,
+            timezone=None,
+            location=None,
+            location_json={"type": "google", "place_id": "place-123"},
+            recurring=False,
+            can_edit=True,
+        )
+        target = {
+            "geo_address_json": {"type": "google", "google_maps_place_id": "place-123"},
+            "coordinate": {"latitude": 51.5, "longitude": -0.1},
+        }
+
+        assert sync_luma._luma_location_matches(event, target)
+        assert sync_luma._luma_location_label(target) == "Google place place-123"
+
+    def test_luma_event_page_appearance_parses_theme_and_tint(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from tools.common import ansible_events_lib
+
+        monkeypatch.setattr(
+            ansible_events_lib.requests,
+            "get",
+            Mock(
+                return_value=SimpleNamespace(
+                    status_code=200,
+                    text='<script>{"theme_meta":{"theme":"legacy"},"tint_color":"#5bbdbf"}</script>',
+                )
+            ),
+        )
+
+        assert ansible_events_lib.luma_event_page_appearance("https://luma.com/ansible-ghjw") == {
+            "theme": "legacy",
+            "tint_color": "#5bbdbf",
+        }
+
+    def test_luma_event_page_appearance_does_not_pair_distant_embedded_objects(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from tools.common import ansible_events_lib
+
+        html = (
+            '<script>{"theme_meta":{"theme":"wrong"},"other":"'
+            + ("x" * 600)
+            + '"}</script><script>{"theme_meta":{"theme":"legacy"},"tint_color":"#5bbdbf"}</script>'
+        )
+        monkeypatch.setattr(
+            ansible_events_lib.requests,
+            "get",
+            Mock(return_value=SimpleNamespace(status_code=200, text=html)),
+        )
+
+        assert ansible_events_lib.luma_event_page_appearance("https://luma.com/ansible-ghjw") == {
+            "theme": "legacy",
+            "tint_color": "#5bbdbf",
+        }
 
     def test_luma_description_keeps_rsvp_and_forum_links_but_omits_sync_footer(self):
         from tools.events import sync_luma
@@ -873,7 +994,40 @@ class TestLumaSync:
         target["description_md"] = sync_luma._create_payload(event)["description_md"].replace("Red Hat", "red Hat")
         assert sync_luma._luma_event_changes(event, target) == ["Description: content differs (see readable diff)"]
 
-    def test_second_plan_is_noop_after_luma_normalizes_description_markdown(self, monkeypatch):
+    def test_missing_theme_fields_in_luma_details_do_not_trigger_updates(self):
+        from tools.events import sync_luma
+
+        event = sync_luma.ForumEvent(
+            topic_id=123,
+            post_id=456,
+            title="Ansible Meetup in London",
+            event_type="meetup",
+            url="https://forum.ansible.com/t/london/123",
+            raw="Event details",
+            start_at=sync_luma.datetime(2027, 3, 12, 18, 0, tzinfo=sync_luma.ZoneInfo("Europe/London")),
+            end_at=None,
+            timezone="Europe/London",
+            location=None,
+            recurring=False,
+            can_edit=True,
+            pretix_url="https://rsvp.ansible.com/ansible-meetups/london-mar-2027/",
+        )
+        target = sync_luma._create_payload(event)
+        target.pop("theme")
+        target.pop("tint_color")
+
+        assert sync_luma._luma_event_changes(event, target) == []
+
+    @pytest.mark.parametrize(
+        ("page_appearance", "expected_action"),
+        [
+            ({"theme": "legacy", "tint_color": "#5bbdbf"}, "no-op"),
+            ({"theme": "floral", "tint_color": "#000000"}, "update"),
+        ],
+    )
+    def test_second_plan_checks_page_theme_tint_after_markdown_normalization(
+        self, monkeypatch, page_appearance, expected_action
+    ):
         from tools.events import sync_luma
 
         topic_id = 45418
@@ -887,7 +1041,7 @@ class TestLumaSync:
             "Register on [Meetup](https://www.meetup.com/ansible-atlanta/events/313523351/).\n\n"
             "**Venue:** HOBNOB Neighborhood Tavern, 1221 Ashford Crossing, Atlanta, us\n\n"
             "<!-- luma-sync:start -->\n\n"
-            "Also listed on Luma: [View the event](https://luma.com/ansible-baq6)\n\n"
+            "Also listed on Luma: [View the event](https://luma.com/ansible-baq6?utm_source=forum)\n\n"
             "<!-- luma-sync:end -->\n"
         )
         topic = {
@@ -900,6 +1054,8 @@ class TestLumaSync:
         assert event is not None
         event.forum_is_public = True
         luma_details = sync_luma._create_payload(event)
+        luma_details["tags"] = [{"name": "in-person"}]
+        luma_details["coordinate"] = {"latitude": 33.889, "longitude": -84.337}
         luma_details["api_id"] = "evt-AIzYD1NpkIPijFE"
         luma_details["slug"] = "ansible-baq6"
         luma_details["description_md"] = (
@@ -910,6 +1066,7 @@ class TestLumaSync:
         monkeypatch.setattr(sync_luma, "safe_discourse_text_req", Mock(return_value=raw_response))
         monkeypatch.setattr(sync_luma, "list_luma_events", Mock(return_value=[luma_details]))
         monkeypatch.setattr(sync_luma, "_luma_event_details", Mock(return_value=luma_details))
+        monkeypatch.setattr(sync_luma, "_luma_page_appearance", Mock(return_value=page_appearance))
 
         candidates = sync_luma.build_candidates(
             now=sync_luma.datetime(2026, 12, 3, tzinfo=sync_luma.UTC),
@@ -918,8 +1075,54 @@ class TestLumaSync:
         )
 
         assert len(candidates) == 1
-        assert candidates[0].action == "no-op"
-        assert candidates[0].reason == "Luma event already matches"
+        assert candidates[0].action == expected_action
+        if expected_action == "no-op":
+            assert candidates[0].reason == "Luma event already matches"
+        else:
+            assert candidates[0].reason == "Luma fields differ: Theme, Tint"
+
+    def test_sync_luma_format_tags_creates_and_reconciles_modality_tags(self, monkeypatch):
+        from tools.events import sync_luma
+
+        event = sync_luma.ForumEvent(
+            topic_id=123,
+            post_id=456,
+            title="Ansible Meetup in London",
+            event_type="meetup",
+            url="https://forum.ansible.com/t/london/123",
+            raw="Event details",
+            start_at=None,
+            end_at=None,
+            timezone=None,
+            location="London Community Hub",
+            recurring=False,
+            can_edit=True,
+            luma_event_id="evt-123",
+        )
+        request = Mock(
+            side_effect=[
+                {"entries": [{"id": "tag-virtual", "name": "virtual", "color": "yellow"}], "has_more": False},
+                {"id": "tag-in-person"},
+                {"applied_count": 1, "skipped_count": 0},
+                {"removed_count": 1, "skipped_count": 0},
+            ]
+        )
+        monkeypatch.setattr(sync_luma, "luma_req", request)
+
+        sync_luma._sync_luma_format_tags(event)
+
+        assert [call.args for call in request.call_args_list] == [
+            ("GET", sync_luma.LUMA_CALENDAR_EVENT_TAGS_PATH),
+            ("POST", sync_luma.LUMA_CALENDAR_EVENT_TAG_CREATE_PATH),
+            ("POST", sync_luma.LUMA_CALENDAR_EVENT_TAG_APPLY_PATH),
+            ("POST", sync_luma.LUMA_CALENDAR_EVENT_TAG_UNAPPLY_PATH),
+        ]
+        assert [call.kwargs for call in request.call_args_list] == [
+            {},
+            {"payload": {"name": "in-person", "color": "barney"}},
+            {"payload": {"tag": "in-person", "event_ids": ["evt-123"]}},
+            {"payload": {"tag": "virtual", "event_ids": ["evt-123"]}},
+        ]
 
 
 class TestSharedApiHelpers:
@@ -1006,6 +1209,34 @@ class TestLumaApiBehavior:
         from tools.events import sync_luma
 
         monkeypatch.setattr(sync_luma, "discourse_topic_is_public", lambda _topic_id: True)
+
+    def test_calendar_settings_apply_only_changed_fields_and_verify_readback(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from tools.events import sync_luma
+
+        desired = sync_luma._desired_calendar_settings()
+        current = {
+            "id": "cal-test",
+            "url": sync_luma.LUMA_CALENDAR_URL,
+            **desired,
+            "tint_color": "#5abcbf",
+        }
+        updated = {**current, **desired}
+        request = Mock(side_effect=[{}, current, {}, updated])
+        monkeypatch.setattr(sync_luma, "luma_req", request)
+        monkeypatch.setattr(sync_luma, "luma_calendar_ids", lambda _identity: {"cal-test"})
+        monkeypatch.setattr(sync_luma.sys, "stdin", SimpleNamespace(isatty=lambda: True))
+        monkeypatch.setattr("builtins.input", lambda _prompt: "y")
+
+        sync_luma.sync_calendar_settings(apply=True)
+
+        request.assert_any_call(
+            "POST",
+            sync_luma.LUMA_CALENDAR_UPDATE_PATH,
+            payload={"calendar_id": "cal-test", "tint_color": sync_luma.LUMA_CALENDAR_TINT_COLOR},
+        )
+        assert request.call_count == 4
 
     def test_connection_retries_are_owned_by_luma_request(self, monkeypatch):
         from tools.events import sync_luma
@@ -3036,6 +3267,18 @@ class TestProvisioningPermissions:
 
 
 class TestForumFirstEventCreation:
+    def test_manual_luma_checks_are_marked_in_cli_output(self, capsys):
+        from tools.events import create_event
+
+        create_event._print_luma_manual_checks()
+
+        output = capsys.readouterr().out
+        assert output.count("❓") == 5
+        assert "map pin" in output
+        assert "Auto" in output
+        assert "publish new events manually" in output
+        assert "Calendar Settings" in output
+
     def test_forum_topic_rejects_explicit_draft_only_capacity_even_when_zero(self, monkeypatch):
         from tools.events import create_event
 
@@ -3348,7 +3591,7 @@ class TestForumFirstEventCreation:
             luma_url=luma_url,
         )
 
-        assert f"Also listed on Luma: [View the event]({luma_url})" in updated
+        assert f"Also listed on Luma: [View the event]({luma_url}?utm_source=forum)" in updated
         assert "### Share" not in updated
         assert "Share this event" not in updated
         assert "Old broken social links" not in updated
@@ -3545,7 +3788,7 @@ class TestForumFirstEventCreation:
         assert "[PASS] Call for proposals" in output
         assert "[PASS] RSVP: matches the URL in hidden metadata" in output
 
-    def test_luma_visibility_tracks_forum_public_readability_and_registration_stays_closed(self):
+    def test_luma_events_stay_private_until_human_release_and_registration_stays_closed(self):
         from tools.events import sync_luma
 
         event = sync_luma.ForumEvent(
@@ -3572,8 +3815,13 @@ class TestForumFirstEventCreation:
 
         event.forum_is_public = True
         payload = sync_luma._create_payload(event)
-        assert payload["visibility"] == "public"
+        assert payload["visibility"] == "private"
         assert payload["registration_open"] is False
+        assert payload["theme"] == "standard"
+        assert payload["tint_color"] == "#5bbdbf"
+        assert payload["cover_url"] == "https://images.lumacdn.com/uploads/hs/5de7e060-4fad-4529-9019-880dedf2c76c.png"
+        assert payload["show_guest_list"] is False
+        assert payload["feedback_email"] == {"enabled": False}
 
     def test_private_forum_topic_is_skipped_by_general_sync(self, monkeypatch):
         from tools.events import sync_luma
@@ -3634,13 +3882,8 @@ class TestForumFirstEventCreation:
         assert payload["visibility"] == "private"
         assert payload["registration_open"] is False
 
-    @pytest.mark.parametrize(
-        ("forum_is_public", "existing_visibility", "expected_visibility"),
-        [(True, "private", "public"), (False, "public", "private")],
-    )
-    def test_forum_visibility_transition_reconciles_luma_without_opening_registration(
-        self, monkeypatch, forum_is_public, existing_visibility, expected_visibility
-    ):
+    @pytest.mark.parametrize("existing_visibility", ["private", "public"])
+    def test_sync_preserves_human_luma_visibility_without_opening_registration(self, monkeypatch, existing_visibility):
         from tools.events import sync_luma
 
         topic_id = 123
@@ -3649,7 +3892,7 @@ class TestForumFirstEventCreation:
             '[event start="2026-10-17T18:00:00" end="2026-10-17T21:00:00" '
             'timezone="Europe/London"]\n[/event]\n\n## Ansible Meetup in London\n\nAgenda\n\n'
             "[RSVP via Pretix](https://rsvp.ansible.com/ansible-meetups/london-oct-2026/)\n\n"
-            f"{sync_luma.FOOTER_START}\n\nAlso listed on Luma: [View the event]({luma_url})\n\n"
+            f"{sync_luma.FOOTER_START}\n\nAlso listed on Luma: [View the event]({luma_url}?utm_source=forum)\n\n"
             f"{sync_luma.FOOTER_END}"
         )
         topic = {
@@ -3663,31 +3906,33 @@ class TestForumFirstEventCreation:
         source_event.forum_is_public = existing_visibility == "public"
         existing_details = sync_luma._create_payload(source_event)
         existing_details["visibility"] = existing_visibility
+        existing_details["tint_color"] = "#000000"
         existing_details.update({"api_id": "evt-123", "slug": "london-meetup", "access": "manage"})
         monkeypatch.setattr(sync_luma, "list_forum_topics", Mock(return_value=[topic]))
         monkeypatch.setattr(sync_luma, "safe_discourse_req", Mock(return_value=topic))
         monkeypatch.setattr(sync_luma, "safe_discourse_text_req", Mock(return_value=raw))
         monkeypatch.setattr(sync_luma, "list_luma_events", Mock(return_value=[existing_details]))
         monkeypatch.setattr(sync_luma, "_luma_event_details", Mock(return_value=existing_details))
-        monkeypatch.setattr(sync_luma, "discourse_topic_is_public", Mock(return_value=forum_is_public))
+        monkeypatch.setattr(sync_luma, "discourse_topic_is_public", Mock(return_value=True))
 
         candidates = sync_luma.build_candidates(
-            now=sync_luma.datetime(2026, 12, 22, tzinfo=sync_luma.UTC),
+            now=sync_luma.datetime(2026, 9, 1, tzinfo=sync_luma.UTC),
         )
 
         assert len(candidates) == 1
         candidate = candidates[0]
-        assert candidate.outside_window is True
+        assert candidate.outside_window is False
         assert candidate.action == "update"
-        assert candidate.reason == "Luma fields differ: Visibility"
+        assert candidate.reason == "Luma fields differ: Tint"
         luma_request = Mock(return_value={})
         monkeypatch.setattr(sync_luma, "luma_req", luma_request)
         monkeypatch.setattr(sync_luma, "safe_discourse_req", Mock())
+        monkeypatch.setattr(sync_luma, "_sync_luma_format_tags", Mock())
 
         sync_luma._apply_one(candidate)
 
         payload = luma_request.call_args.kwargs["payload"]
-        assert payload["visibility"] == expected_visibility
+        assert "visibility" not in payload
         assert payload["registration_open"] is False
 
     def test_apply_aborts_if_forum_public_read_status_changed_after_plan(self, monkeypatch):
