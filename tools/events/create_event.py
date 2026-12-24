@@ -8,7 +8,7 @@ import re
 import sys
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from tools.common.ansible_events_lib import (
@@ -615,27 +615,60 @@ def build_forum_draft_markdown(
 
 ## {event_name}
 
-Join the Ansible community in {city_info.city} for an evening of talks and conversation.
+Join the Ansible community in {city_info.city} to learn from practical examples, ask questions, and meet local automation practitioners. People at different experience levels are welcome; check the agenda below for the level and any prerequisites for each session.
+
+Looking for another meetup? [Browse upcoming Ansible Community events in the Forum](https://forum.ansible.com/c/events/8).
 
 **Venue:** {venue or "To be announced"}
 
 ### Agenda
 
-{agenda or "*Organiser: add the planned talks, activities, or an explicit call for proposals.*"}
+{agenda or "The agenda is in progress. We’ll add confirmed sessions and timings here."}
+
+<!--
+Add a timed run of show. Example:
+- 18:00 Doors open and welcome
+- 18:15 First session and questions
+- 19:00 Break
+- 19:15 Second session and questions
+- 20:00 Informal discussion and close
+
+For every confirmed talk or workshop, copy this example and replace the prompts:
+### {{Practical session title}} — {{Speaker name}}
+**Speaker bio:** {{short bio approved by the speaker; role and organisation are optional}}
+**Forum account:** {{@username or public profile link, if the speaker wants to share it}}
+{{What practical problem will this session address?}}
+**You’ll learn:** {{two or three concrete takeaways}}
+**Who it’s for:** {{audience and experience level}}
+**Prerequisites:** {{none, or what attendees should know or bring}}
+**Format and duration:** {{talk, demo, workshop; minutes; Q&A}}
+-->
 
 ### Call for proposals
 
-{cfp or "Have a topic to share? Reply to this post with a title, short abstract, and a one-line bio. The organiser will follow up with speakers."}
+{cfp or "Have a practical lesson, demo, or question to share for this or a future meetup? Reply with a working title and one sentence about what attendees might learn. Rough ideas are welcome; you do not need a polished abstract. The organiser will help shape the session and follow up here."}
 
 ### RSVP
 
-Pretix registration link will be added after review.
+<!-- Pretix registration link will be added after review. -->
+<!-- Example after provisioning: **[RSVP via Pretix](https://rsvp.ansible.com/...)** -->
+Since January 2026, most Ansible Community events have moved from Meetup Pro to the Ansible Forum for event updates and discussion. Follow the RSVP link to Pretix; if prompted, sign in to your Forum account and Pretix will bring you back to finish reserving your place.
 
 ### Accessibility and getting there
 
-*Organiser: add accessibility information, directions, and public transport details when available.*
+For general arrival questions, reply to this topic. For personal accessibility needs, use the private organiser contact link in Questions and discussion below; please keep personal details out of this public topic. We’ll add confirmed entrance and travel information here.
+<!-- Add confirmed entrance and travel directions, accessibility information, and the best contact for access questions. Do not guess; say when details will be updated if they are not confirmed yet. -->
 
-Questions or talk proposals? Reply here so the local community can coordinate.
+### Questions and discussion
+
+Questions about the agenda or getting here? Reply in this topic and we’ll get back to you. Would you like to share your story at this or a future meetup? Reply with a rough idea and we’ll help shape it. For a private question, use the link below; please keep personal details out of public replies.
+<!-- organiser message link pending -->
+
+### Slides and resources
+
+Find slides from previous Ansible Community events in the [event slides topic](https://forum.ansible.com/tag/event-slides/440). After this event, we’ll add speaker-approved slides, demos, notes, and recordings here if they’re available. We’ll also reply with context and a question to keep the conversation going.
+
+### Code of Conduct
 
 [Code of Conduct]({CODE_OF_CONDUCT_URL})
 """
@@ -676,7 +709,7 @@ def draft_forum_post(args: argparse.Namespace) -> None:
     if capacity <= 0:
         raise ApiError("Capacity must be a positive integer")
     venue = args.venue or _prompt_value("Venue (or 'To be announced')", "To be announced")
-    agenda = _prompt_value("Agenda (optional; can be edited in the Forum post)")
+    agenda = _prompt_value("Agenda (optional; add speaker blocks in the generated Markdown)")
     cfp = _prompt_value("CFP instructions (optional; can be edited in the Forum post)")
     markdown = build_forum_draft_markdown(
         city=city_slug,
@@ -702,17 +735,52 @@ def _remove_share_sections(raw: str) -> str:
     return cleaned + "\n"
 
 
+def _organiser_message_url(city_slug: str, event_slug: str) -> str:
+    """Build the private organiser message link for a provisioned city event."""
+    city = get_city(city_slug)
+    if city is None or city not in CITIES:
+        raise ApiError(f"Unknown city {city_slug!r}; cannot build an organiser message link")
+    if not re.fullmatch(r"[a-z0-9-]+", event_slug):
+        raise ApiError(f"Invalid Pretix event slug {event_slug!r}; cannot build an organiser message link")
+    title = f"{city.city} — Meetup planning"
+    body = (
+        f"Please add @{city.organiser_group} as a recipient so the local organisers can follow up.\n\n"
+        f"I have a private question about access or arrival for {event_slug}. "
+        "I will share the details in this message."
+    )
+    query = urlencode({"groupname": "meetup-admins", "title": title, "body": body})
+    return f"{DISCOURSE_URL.rstrip('/')}/new-message?{query}"
+
+
 def _update_forum_post(*, post_id: int, raw: str, run_as: str, pretix_url: str, luma_url: str | None = None) -> str:
     """Write downstream RSVP and Luma URLs into the source Forum post."""
     metadata_changes: dict[str, object] = {"pretix_url": pretix_url}
     if luma_url is not None:
         metadata_changes["luma_url"] = luma_url
     updated = update_event_metadata(raw, **metadata_changes)
+    if "<!-- organiser message link pending -->" in updated:
+        city_slug = parse_event_metadata(raw).get("city")
+        if not isinstance(city_slug, str):
+            raise ApiError("Forum event metadata is missing its city for the organiser message link")
+        pretix_path = urlparse(pretix_url).path.rstrip("/")
+        event_slug = pretix_path.rsplit("/", maxsplit=1)[-1]
+        message_url = _organiser_message_url(city_slug, event_slug)
+        updated = re.sub(
+            r"(?im)^<!--\s*organiser message link pending\s*-->$",
+            f"[Message the organisers privately]({message_url})",
+            updated,
+        )
     updated = re.sub(
         r"(?im)^Pretix registration link will be added after review\.$",
         f"**[RSVP via Pretix]({pretix_url})**",
         updated,
     )
+    updated = re.sub(
+        r"(?im)^<!--\s*Pretix registration link will be added after review\.\s*-->$",
+        f"**[RSVP via Pretix]({pretix_url})**",
+        updated,
+    )
+    updated = re.sub(r"(?im)^<!--\s*Example after provisioning:.*?-->\s*\n?", "", updated)
     updated = re.sub(r"(?im)^\*\[RSVP link pending\.\.\.\]\*$", f"**[RSVP via Pretix]({pretix_url})**", updated)
     updated = _remove_share_sections(updated)
     if updated != raw:
@@ -849,13 +917,17 @@ def _reconcile_pretix_event(source: dict[str, Any], event_slug: str) -> None:
     from tools.environment.provision_environment import reconcile_pretix_event_settings
 
     event_date = source["start"]
+    city = source["city"]
+    organiser_message_url = _organiser_message_url(city.slug, event_slug)
     success_text = (
         f"Thanks for registering! We’re happy you’re coming. See you at **{source['name']}** on **{event_date.day} "
         f"{event_date.strftime('%B %Y')}**.\n\n"
         f"- **Join in:** [Reply to the event post]({source['url']}). What would you like to learn about Ansible?\n"
-        "- **Would you like to speak?** We need meetup speakers. Share an Ansible tip, demo, or short talk. Reply to "
-        "the post with your idea.\n"
+        "- **Would you like to speak?** Share an Ansible tip, demo, or short talk for this or a future meetup. "
+        "Rough ideas are welcome; reply to the post and we’ll help shape them.\n"
         f"- **Invite others:** [Share the event post]({source['url']}).\n\n"
+        f"New to Ansible or a long-time user? You’re welcome. Check the event post for each session’s level and "
+        f"prerequisites. For personal access needs, [message the organisers privately]({organiser_message_url}).\n\n"
         "New to the Ansible Forum?\n\n"
         f"- [Read the welcome post]({FORUM_WELCOME_URL})\n"
         f"- [Get help with Ansible]({FORUM_HELP_URL})\n"

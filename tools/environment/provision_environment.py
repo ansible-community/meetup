@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode
 
 from tools.common.cities import CITIES, CityInfo, sort_cities
 from tools.common.ansible_events_lib import (
@@ -25,6 +26,7 @@ from tools.common.ansible_events_lib import (
     DEFAULT_ITEM_NAME,
     DEFAULT_QUOTA_NAME,
     DISCOURSE_PARENT_CATEGORY_ID,
+    DISCOURSE_URL,
     EVENTS_FORUM_URL,
     MIGRATED_GROUP_NAME,
     MEETUP_INVITE_DESCRIPTION_PREFIX,
@@ -57,6 +59,7 @@ from tools.common.ansible_events_lib import (
 
 CATEGORY_PERMISSION_FULL = 1
 CATEGORY_PERMISSION_CREATE_POST = 2
+GROUP_MESSAGEABLE_EVERYONE = 99
 INVITE_PENDING_ENDPOINT = f"u/{INVITE_API_USERNAME}/invited/pending.json"
 INVITE_MAX_REDEMPTIONS = 5_000
 _LOG_INDENT = 0
@@ -120,6 +123,7 @@ class CityForumPlan:
             ),
             "visibility_level": GROUP_VISIBILITY_OWNERS_ONLY,
             "members_visibility_level": GROUP_VISIBILITY_OWNERS_ONLY,
+            "messageable_level": GROUP_MESSAGEABLE_EVERYONE,
             "public_admission": False,
             "allow_membership_requests": False,
             "automatic_membership_email_domains": "",
@@ -148,16 +152,21 @@ class CityForumPlan:
         """Build desired category permissions and presentation settings."""
         if self.organiser_group_id is None:
             raise ApiError(f"Organiser group ID is missing for city {self.city.slug!r}")
+        contact_query = urlencode({"groupname": "meetup-admins", "title": f"{self.city.city} — Meetup planning"})
+        contact_url = f"{DISCOURSE_URL.rstrip('/')}/new-message?{contact_query}"
         return {
             "name": self.city.city,
             "parent_category_id": DISCOURSE_PARENT_CATEGORY_ID,
             "color": "EE0000",
             "text_color": "FFFFFF",
             "description": (
-                f"Ansible Community Meetup events in {self.city.city}. "
-                "Free, in-person meetups for automation enthusiasts — "
-                "talks, networking, and community. "
-                f"RSVP to upcoming Ansible Meetup {self.city.city} events below."
+                f"Welcome to Ansible meetups in {self.city.city}. New to Ansible or have you used it for years? "
+                "You’re welcome here. See the [Meetup guide]"
+                "(https://docs.ansible.com/projects/meetup/en/latest/) for what to expect and ways to take part.\n\n"
+                f"Have a question about meetups in {self.city.city}, a talk idea, or time to help? "
+                "Reply here to start a public conversation. For venue, sponsorship, or personal questions, "
+                f"[message the organisers privately]({contact_url}). "
+                f"Please add @{self.organiser_group_name} as a recipient."
             ),
             # Everyone can read and reply; only this city's organisers can create topics.
             "permissions": {
@@ -427,6 +436,7 @@ GROUP_RECONCILE_FIELDS = (
     "bio_raw",
     "visibility_level",
     "members_visibility_level",
+    "messageable_level",
     "public_admission",
     "allow_membership_requests",
     "automatic_membership_email_domains",
@@ -438,6 +448,7 @@ FIELD_LABELS: dict[str, str] = {
     "bio_raw": "description",
     "visibility_level": "visibility",
     "members_visibility_level": "member visibility",
+    "messageable_level": "message permission",
     "public_admission": "public admission",
     "allow_membership_requests": "membership requests",
     "automatic_membership_email_domains": "automatic membership domains",
@@ -1041,11 +1052,13 @@ def reconcile_city_category_access(
         if sorted(set(desired_ids)) != sorted(set(current_ids)):
             changes["moderating_group_ids"] = sorted(set(desired_ids))
         if plan is not None:
+            manual_category_description = not plan.category_created
             changes.update(
                 {
                     field: value
                     for field, value in city_settings.items()
                     if field not in {"permissions", "moderating_group_ids"}
+                    and not (field == "description" and manual_category_description)
                     and (field not in current or not same_configuration_value(field, current[field], value))
                 }
             )
@@ -1081,10 +1094,12 @@ def reconcile_city_category_access(
 
         if plan is not None:
             set_log_scope(plan.city.city)
+            manual_status = {"description": "OK:MANUAL"} if not plan.category_created else None
             log_resource_status(
                 f"Events > {plan.city.city}",
                 city_settings,
                 None if plan.category_created else {**current, "permissions": current_permissions},
+                manual_status,
             )
 
     if updated_categories:
