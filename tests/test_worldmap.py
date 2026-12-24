@@ -132,7 +132,10 @@ def test_rendered_page_uses_ansible_theme_and_map_controls() -> None:
     assert "const regionHeading = document.createElement('h3');" in page
     assert "const heading = document.createElement('h4');" in page
     assert ".region summary h3 { display: inline; margin: 0; font-size: 1.25rem; line-height: 1.3; }" in page
-    assert ".country { margin: 12px 0 5px; color: var(--ink); font-size: 1.1rem; font-weight: 700; line-height: 1.35; }" in page
+    assert (
+        ".country { margin: 12px 0 5px; color: var(--ink); "
+        "font-size: 1.1rem; font-weight: 700; line-height: 1.35; }" in page
+    )
     assert "#map-status.map-error" in page
     assert "WebGL may be disabled or unavailable in this browser." in page
     assert "function showMapFailure(message)" in page

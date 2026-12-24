@@ -30,7 +30,6 @@ if str(ROOT) not in sys.path:
 from tools.common.ansible_events_lib import (  # noqa: E402
     ApiError,
     DISCOURSE_PARENT_CATEGORY_ID,
-    DISCOURSE_URL,
     INVITE_API_USERNAME,
     LUMA_CALENDAR_URL,
     WORLD_MAP_GROUP_NAME,
