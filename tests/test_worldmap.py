@@ -9,6 +9,7 @@ import pytest
 
 from tools.common.ansible_events_lib import (
     ApiError,
+    DISCOURSE_PARENT_CATEGORY_ID,
     INVITE_API_USERNAME,
     WORLD_MAP_GROUP_NAME,
     WORLD_MAP_INVITE_DESCRIPTION_PREFIX,
@@ -94,6 +95,7 @@ def test_rendered_page_uses_ansible_theme_and_map_controls() -> None:
                 "lat": 51.5,
                 "lon": -0.1,
                 "invite_url": "https://forum.ansible.com/invites/worldmap-london",
+                "about_topic_url": "https://forum.ansible.com/t/about-london/123",
             }
         ],
         "2026-11-06 10:00 UTC",
@@ -104,6 +106,7 @@ def test_rendered_page_uses_ansible_theme_and_map_controls() -> None:
     assert data["locations"][0]["city"] == "<script>alert(1)</script>"
     assert data["locations"][0]["timezone"] == "Europe/London"
     assert data["locations"][0]["invite_url"] == "https://forum.ansible.com/invites/worldmap-london"
+    assert data["locations"][0]["about_topic_url"] == "https://forum.ansible.com/t/about-london/123"
     assert "generated_at" not in data
     assert r"\u003cscript\u003e" in match.group(1)
     assert "events" not in data
@@ -126,9 +129,19 @@ def test_rendered_page_uses_ansible_theme_and_map_controls() -> None:
     assert "value.normalize('NFD')" in page
     assert "location.slug" in page
     assert "function searchMatches(location, query)" in page
+    assert "const regionHeading = document.createElement('h3');" in page
+    assert "const heading = document.createElement('h4');" in page
+    assert ".region summary h3 { display: inline; margin: 0; font-size: 1.25rem; line-height: 1.3; }" in page
+    assert ".country { margin: 12px 0 5px; color: var(--ink); font-size: 1.1rem; font-weight: 700; line-height: 1.35; }" in page
+    assert "#map-status.map-error" in page
+    assert "WebGL may be disabled or unavailable in this browser." in page
+    assert "function showMapFailure(message)" in page
+    assert "button, .subscribe, .about-link" in page
+    assert "button:hover, .subscribe:hover, .about-link:hover" in page
     assert "link.href = location.invite_url;" in page
-    assert "card.append(select, createJoinLink(location));" in page
-    assert "popup.append(city, country, createJoinLink(location));" in page
+    assert "link.href = location.about_topic_url;" in page
+    assert "card.append(select, createJoinLink(location), createAboutLink(location));" in page
+    assert "popup.append(city, country, createJoinLink(location), createAboutLink(location));" in page
     assert "link.setAttribute('aria-label', `Join the ${location.city} community`);" in page
     assert "link.rel = 'noopener noreferrer';" in page
     assert ".maplibregl-popup-content { color: var(--ink) !important; background: var(--surface) !important;" in page
@@ -141,14 +154,19 @@ def test_rendered_page_uses_ansible_theme_and_map_controls() -> None:
     assert page.index('id="map"') < page.index('id="results-heading"')
     assert 'id="community-links-heading"' in page
     assert page.index('id="community-links-heading"') < page.index('id="map"')
+    assert page.index("Explore the Ansible Meetup guide") < page.index("Subscribe to the Ansible Bullhorn")
+    assert 'href="https://forum.ansible.com/c/events/8"' in page
+    assert page.index("See all events") < page.index("Subscribe to the Ansible Bullhorn")
+    assert 'href="https://docs.ansible.com/projects/meetup/"' in page
+    assert 'Visit the <a href="https://docs.ansible.com/projects/meetup/">Ansible Meetup guide</a>' in page
     assert 'href="webcal://forum.ansible.com/discourse-post-event/events.ics"' in page
     assert "calendar.google.com/calendar/r?cid=https%3A%2F%2Fforum.ansible.com" in page
     assert "outlook.live.com/calendar/0/addfromweb?url=https%3A%2F%2Fforum.ansible.com" in page
     assert "Subscribe to all Forum events" in page
     assert "Subscribe to the Ansible Bullhorn" in page
-    assert 'class="luma-subscribe-btn"' in page
-    assert 'target="_blank" rel="noopener noreferrer"' in page
     assert ">Follow on Luma</a>" in page
+    assert page.count('class="subscribe"') >= 4
+    assert 'target="_blank" rel="noopener noreferrer"' in page
     assert "The Ansible Community calendar shares some, but not all, Ansible events." in page
     assert "user_event_cities" not in page
     assert "Get event notices" not in page
@@ -162,7 +180,11 @@ def test_rendered_page_uses_ansible_theme_and_map_controls() -> None:
     assert "map.setStyle(nextStyle, {diff: false})" in page
     assert "map.on('style.load', addMeetupLayers)" in page
     assert "if (typeof maplibregl === 'undefined')" in page
-    assert "The interactive map is unavailable. Search or browse the locations below." in page
+    assert "details.open = true" not in page
+    assert (
+        "The map could not start. WebGL may be disabled or unavailable in this browser. Try enabling WebGL or using "
+        "another browser, then reload. You can still search or browse the locations below."
+    ) in page
     assert "mapStyles.href = 'https://unpkg.com/maplibre-gl@^5/dist/maplibre-gl.css';" in page
     assert "mapStyles.addEventListener('load', startMap" in page
     assert "mapStyles.addEventListener('error'" in page
@@ -212,6 +234,90 @@ def test_fetches_complete_paginated_pending_invites_for_every_active_city(monkey
         (f"u/{INVITE_API_USERNAME}/invited/pending.json", INVITE_API_USERNAME, 0),
         (f"u/{INVITE_API_USERNAME}/invited/pending.json", INVITE_API_USERNAME, split),
     ]
+
+
+def test_fetches_city_about_topic_url_from_category_under_events(monkeypatch: pytest.MonkeyPatch) -> None:
+    categories = [
+        {"id": DISCOURSE_PARENT_CATEGORY_ID, "name": "Events", "parent_category_id": None},
+        {
+            "id": 123,
+            "name": TEST_CITY.city,
+            "parent_category_id": DISCOURSE_PARENT_CATEGORY_ID,
+            "topic_url": "/t/about-london/123",
+        },
+        {
+            "id": 456,
+            "name": "Other category",
+            "parent_category_id": 999,
+            "topic_url": "https://forum.ansible.com/t/other/456",
+        },
+    ]
+    calls: list[tuple[int | None, bool]] = []
+
+    def get_categories(*, root_id: int | None = None, include_response_body: bool = True) -> list[dict[str, object]]:
+        calls.append((root_id, include_response_body))
+        return categories
+
+    monkeypatch.setattr(generate_worldmap, "discourse_categories", get_categories)
+
+    urls = generate_worldmap.fetch_city_about_topic_urls((TEST_CITY,))
+
+    assert urls == {TEST_CITY.slug: "https://forum.ansible.com/t/about-london/123"}
+    assert calls == [(DISCOURSE_PARENT_CATEGORY_ID, False)]
+
+
+@pytest.mark.parametrize(
+    ("categories", "message"),
+    [
+        ([], "expected exactly one Forum category"),
+        (
+            [
+                {
+                    "id": 123,
+                    "name": TEST_CITY.city,
+                    "parent_category_id": DISCOURSE_PARENT_CATEGORY_ID,
+                    "topic_url": "/t/about-london/123",
+                },
+                {
+                    "id": 124,
+                    "name": TEST_CITY.city,
+                    "parent_category_id": DISCOURSE_PARENT_CATEGORY_ID,
+                    "topic_url": "/t/about-london/124",
+                },
+            ],
+            "expected exactly one Forum category",
+        ),
+        (
+            [
+                {
+                    "id": 123,
+                    "name": TEST_CITY.city,
+                    "parent_category_id": DISCOURSE_PARENT_CATEGORY_ID,
+                }
+            ],
+            "missing its About topic URL",
+        ),
+        (
+            [
+                {
+                    "id": 123,
+                    "name": TEST_CITY.city,
+                    "parent_category_id": DISCOURSE_PARENT_CATEGORY_ID,
+                    "topic_url": "https://evil.example/t/about-london/123",
+                }
+            ],
+            "Discourse URL is outside the configured Forum origin",
+        ),
+    ],
+)
+def test_rejects_missing_duplicate_or_unsafe_city_about_topics(
+    monkeypatch: pytest.MonkeyPatch, categories: list[dict[str, object]], message: str
+) -> None:
+    monkeypatch.setattr(generate_worldmap, "discourse_categories", lambda **_kwargs: categories)
+
+    with pytest.raises(RuntimeError, match=message) as error:
+        generate_worldmap.fetch_city_about_topic_urls((TEST_CITY,))
+    assert error.type.__name__ == "ApiError"
 
 
 @pytest.mark.parametrize("duplicate", [False, True])
@@ -318,6 +424,24 @@ def test_failed_generation_keeps_previous_page_unchanged(monkeypatch: pytest.Mon
     assert destination.read_text(encoding="utf-8") == "existing page"
 
 
+def test_failed_about_topic_lookup_keeps_previous_page_unchanged(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    destination = tmp_path / "map.html"
+    destination.write_text("existing page", encoding="utf-8")
+    monkeypatch.setattr(
+        generate_worldmap,
+        "discourse_get_json",
+        lambda *_args, **_kwargs: pending_response([make_invite(TEST_CITY, 1)]),
+    )
+    monkeypatch.setattr(generate_worldmap, "discourse_categories", lambda **_kwargs: [])
+
+    with pytest.raises(ApiError, match=f"City {TEST_CITY.city}: expected exactly one Forum category"):
+        generate_worldmap.generate_page(destination, cities=(TEST_CITY,))
+
+    assert destination.read_text(encoding="utf-8") == "existing page"
+
+
 def test_invite_url_is_shared_by_directory_and_popup_without_exposing_credentials(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -326,6 +450,18 @@ def test_invite_url_is_shared_by_directory_and_popup_without_exposing_credential
         generate_worldmap,
         "discourse_get_json",
         lambda *_args, **_kwargs: pending_response([invite]),
+    )
+    monkeypatch.setattr(
+        generate_worldmap,
+        "discourse_categories",
+        lambda **_kwargs: [
+            {
+                "id": 123,
+                "name": TEST_CITY.city,
+                "parent_category_id": DISCOURSE_PARENT_CATEGORY_ID,
+                "topic_url": f"/t/about-{TEST_CITY.slug}/123",
+            }
+        ],
     )
     destination = tmp_path / "map.html"
 
@@ -336,14 +472,21 @@ def test_invite_url_is_shared_by_directory_and_popup_without_exposing_credential
     assert match is not None
     data = json.loads(match.group(1))
     assert data["locations"][0]["invite_url"] == normalize_discourse_invite_url(invite["link"])
+    assert data["locations"][0]["about_topic_url"] == f"https://forum.ansible.com/t/about-{TEST_CITY.slug}/123"
     assert "forum-api-secret" not in page
     assert "forum-api-secret" not in caplog.text
     assert "link.href = location.invite_url;" in page
-    assert "card.append(select, createJoinLink(location));" in page
-    assert "popup.append(city, country, createJoinLink(location));" in page
+    assert "link.href = location.about_topic_url;" in page
+    assert "card.append(select, createJoinLink(location), createAboutLink(location));" in page
+    assert "popup.append(city, country, createJoinLink(location), createAboutLink(location));" in page
     assert "link.target = '_blank';" in page
     assert "link.rel = 'noopener noreferrer';" in page
     assert "Join the ${location.city} community" in page
+    assert "Suggest a talk or offer to help" in page
+    assert ".subscribe, .about-link { white-space: normal; }" in page
+    assert (
+        "link.setAttribute('aria-label', `Suggest a talk or offer to help in the ${location.city} community`);" in page
+    )
 
 
 @pytest.mark.parametrize(

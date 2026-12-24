@@ -1,23 +1,17 @@
-Hello {recipient's name},
- 
-I am {name} , co-organizer at Ansible {place/city of the meetup} Meetup [0].
+Subject: Would you share a practical Ansible story at {city} Meetup?
 
-Ansible is an open-source community project sponsored by Red Hat [1].
-It is the simplest way to automate IT. Ansible delivers simple IT automation that ends repetitive tasks and frees up DevOps teams for more strategic work.
-Ansible Community [2] is a gathering of a small group of Systems Engineers, DevOps, and SREs to discuss their automation journey focusing on Ansible.
-Ansible {place/city of the meetup} Meetup is a place for Ansible users and developers of all types to meet each other, share knowledge and swap Ansible stories.We meet every month/once in two months to talk about the above-mentioned topics and ideas. 
+Hi {name},
 
-{Share the reference you met or learned about the potential speaker and their work. Also, why would their talk be helpful for the event, group, and community? You can share some ideas for the talks with them.} 
+I’m {organiser}, one of the volunteers with Ansible {city}. We’re planning a meetup on {date} for people who use or are curious about Ansible and automation.
 
-Would you be interested in giving a talk or taking a workshop or hands-on session on {date} for the {name of the group}?
+I saw your work on {specific project, question, or experience}. Would you be interested in sharing what you learned? A short demo, lightning talk, practical story, or workshop could all work. You don’t need a polished conference talk; we can shape the idea and format together.
 
-Please let me know if you need further information.
+The event is {in person at venue / online}. We expect a {audience level} audience, and a session of about {duration} would fit.
 
-I will look forward to your answer.
+The [Forum event topic]({forum_event_url}) has the agenda and event discussion. The [Ansible Meetup guide](https://docs.ansible.com/projects/meetup/) explains what attendees and speakers can expect. People can also find other dates in the [Forum Events category](https://forum.ansible.com/c/events/8).
 
-Thank you,
+Would you be open to a short conversation? No problem if the timing is not right. You can also reply with a rough idea and we’ll take it from there.
+
+Thanks,
 {your_name}
-
-[0] link for the Meetup
-[1] https://www.ansible.com/
-[2] https://www.ansible.com/community
+Ansible {city} Meetup organiser

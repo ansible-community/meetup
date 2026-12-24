@@ -2,6 +2,8 @@
 
 The Ansible Community Meetup documentation is maintained in the open in [ansible-community/meetup](https://github.com/ansible-community/meetup). Small corrections and larger improvements are welcome.
 
+This guide is for improving the Meetup toolkit and its documentation. If you want to take part in a community event, see [ways to help as an attendee, speaker, or organiser](../organisers/role.md#start-with-one-small-contribution); event-specific questions and talk ideas belong in the Forum event topic or with its organiser.
+
 ## Make a documentation change
 
 1. [Report documentation feedback](https://github.com/ansible-community/meetup/issues/new/choose)

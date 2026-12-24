@@ -4,3 +4,48 @@
   font-size: 0.8rem;
   font-weight: 700;
 }
+
+.meetup-home-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin: 1.5rem 0 0.75rem;
+}
+
+.meetup-home-actions .md-button:not(.md-button--primary) {
+  border: 1px solid var(--md-primary-fg-color);
+  color: var(--md-primary-fg-color);
+}
+
+.meetup-home-actions .md-button:not(.md-button--primary):hover {
+  background-color: color-mix(in srgb, var(--md-primary-fg-color) 12%, transparent);
+}
+
+.meetup-home-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr));
+  gap: 1rem;
+  margin: 1rem 0 2rem;
+}
+
+.meetup-home-card {
+  padding: 1rem 1.15rem;
+  border: 1px solid var(--md-default-fg-color--lightest);
+  border-top: 0.25rem solid var(--md-primary-fg-color);
+  border-radius: 0.35rem;
+  background: var(--md-default-bg-color);
+}
+
+.meetup-home-card h3 {
+  margin-top: 0;
+}
+
+.meetup-home-card p {
+  margin-bottom: 0.8rem;
+}
+
+.meetup-home-card a {
+  display: inline-block;
+  margin: 0.15rem 0;
+  font-weight: 600;
+}
