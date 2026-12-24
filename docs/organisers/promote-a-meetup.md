@@ -12,8 +12,8 @@ Promote the Forum event topic so people can read the details and join the discus
 ## Share the event
 
 1. Share the Forum topic URL in local community channels, social media, relevant user groups, and calendars.
-2. Use the [social media post templates](social_media_post_templates/pre_event_post_templates.md), replacing placeholders and clearly identifying the Forum event page and Pretix RSVP link.
-3. Ask the Ansible Social Matrix room about including the event in Bullhorn. See the [Bullhorn category](https://forum.ansible.com/c/news/bullhorn/17).
+2. Use the [pre-event post templates](social_media_post_templates/pre_event_post_templates.md), replacing every placeholder. Lead with what attendees will learn and make the Forum topic the single primary link.
+3. Ask in the [Bullhorn category](https://forum.ansible.com/c/news/bullhorn/17) about including the event in the newsletter.
 4. Check the topic periodically and answer questions. Update the Forum post if event information changes.
 
-Use the [event-day templates](social_media_post_templates/during_event_post_templates.md) for timely updates. External posts should point people to the Forum topic, not bypass it with a bare ticket link.
+External posts should point people to the Forum topic, not bypass it with a bare ticket link. Keep one primary action per post. Only promise beginner support or a particular access arrangement when the event team has confirmed it. For reminders and day-of access notes, use the [during-event post templates](social_media_post_templates/during_event_post_templates.md). Follow the event’s consent and photography guidance; don’t post attendee names or identifiable photos without permission.

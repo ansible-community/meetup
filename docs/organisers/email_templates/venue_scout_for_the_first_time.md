@@ -1,28 +1,20 @@
-Hello {recipient's name},
+Subject: Could you host an Ansible {city} community meetup?
 
-I am {name} , co-organizer at Ansible {place/city of the meetup} Meetup [0].
+Hi {name},
 
-Ansible is an open-source community project sponsored by Red Hat [1]. It is the simplest way to automate IT. Ansible delivers simple IT automation that ends repetitive tasks and frees up DevOps teams for more strategic work. Ansible Community [2] is a gathering of a small group of Systems Engineers, DevOps, and SREs to discuss their automation journey focusing on Ansible. Ansible {place/city of the meetup} Meetup is a platform for upstream and downstream to meet each other to share knowledge and Ansible stories. We meet every month/once in two months to talk about the above said topics and ideas.
+I’m {organiser}, a volunteer with Ansible {city}. We bring local people together to share practical automation experience. Our meetups are free to attend, and people with different levels of Ansible experience are welcome.
 
-We are looking for a place to hold our meetups with the following specifications
-    1. Expected Attendees are {number}
-    2. Presentation setup
-    3. Recording - audio, video setup, microphone for the audience
-    4. Wifi
-    5. Seating arrangement suitable for workshop
-    6. Parking facility
+Would your organisation be able to host us on {date} from {start time} to {end time}? We expect about {number} attendees.
 
-Would you be interested in providing the space for us to hold our Meetup on {date}?
+We’re looking for a room with:
 
-We are happy to advertise your name as a venue sponsor and promote it from the official Ansible account on social media platforms, Linkedin, Mastodon, Twitter, and Bullhorn, the Ansible contributor community newsletter.
+- Seating for {number} people, with space for a hands-on session if needed
+- A screen or projector and a microphone if the room needs one
+- Wi-Fi for attendees
+- Clear arrival and access instructions
 
-Please let me know if you need further information.
+Please reply if this might work, and let me know about any venue requirements or costs. We can discuss promotion and practical details together before confirming anything.
 
-We are looking forward to your reply.
-
-[0] link for the Meetup
-[1] https://www.ansible.com/
-[2] https://www.ansible.com/community
-
-Thank you,
-{your name}
+Thanks,
+{organiser}
+Ansible {city} Meetup organiser

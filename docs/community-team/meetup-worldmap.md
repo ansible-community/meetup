@@ -6,7 +6,8 @@ The World Map should help people discover an Ansible meetup location and reach t
 
 - Show active locations from the canonical city registry, with accurate city names, countries, regions, time zones, and coordinates.
 - Let visitors find a location through search, a region filter, the directory, or the map. Map interaction must not be required to find or join a group.
-- Provide a direct, city-specific **Join the {city} community** link to the Forum.
+- Provide two clear actions for every city: **Join the {city} community**, or **Suggest a talk or offer to help** in the public local topic.
+- Welcome people who are new to Ansible and people who have used it for years. Encourage visitors to share the group with colleagues who may want to learn or exchange practical experience.
 - Attribute successful joins to the World Map invite source, separately from Meetup Pro migration invites.
 - Keep the public page static. Visitors should not need API access, sign in to browse locations, or send their location to a server.
 
@@ -16,8 +17,9 @@ The map is a location and community directory. Event dates, registration, and RS
 
 1. Open the [Ansible meetup map](../map.html).
 2. Search for a city, country, or region, or browse by region. Search accepts accented and unaccented spellings.
-3. Choose **Join the {city} community** from the city entry or its map popup. Selecting a city and opening its invite are separate actions.
-4. Continue on the Forum invite page. A visitor may sign in or create a Forum account to accept the invitation.
+3. Choose **Join the {city} community** to accept its city invite, or **Suggest a talk or offer to help** to open the local topic. Reply there with a talk idea, an event question, or an offer to help. Use the private contact link in that post for venue, sponsorship, or personal questions.
+4. New Ansible users and long-time practitioners are welcome. Share the group with colleagues who may enjoy learning together or comparing how they use automation.
+5. Continue on the Forum invite page. A visitor may sign in or create a Forum account to accept the invitation.
 
 Accepting a World Map invite adds the member to the matching `meetup-attendee-{slug}` group and `meetup-worldmap`. The invite does not grant moderator or administrator access. Meetup Pro migration links remain a separate route and add `meetup-migrated-attendees` instead.
 
@@ -25,9 +27,31 @@ For event dates and registration, visit the [Forum Events category](https://foru
 
 ## Current implementation status
 
-The generator reads the complete pending invite list through the shared Forum API client, validates one exact World Map invite for each active city, and embeds the validated URLs in `docs/map.html`. It stops before writing the page if access, pagination, invite configuration, expiry, uses, or URL validation fails. It never creates or repairs invites.
+The generator reads the complete pending invite list and the Events category tree through the shared Forum API client. For every active city, it validates one exact World Map invite and reads the matching direct child category's `topic_url`. Both URLs must be on the configured Forum host before they are embedded in `docs/map.html`. It stops before writing the page if category matching, API completeness, invite configuration, expiry, uses, or URL validation fails. It never creates or repairs invites.
 
-The generated page is `docs/map.html`. The page already provides search, region filtering, a grouped directory, and an interactive MapLibre map. The directory should remain useful if the map cannot load.
+The generated page is `docs/map.html`. The page provides search, region filtering, a grouped directory, and an interactive MapLibre map. Each city directory item and map popup has separate **Join the {city} community** and **Suggest a talk or offer to help** actions. The latter opens the public About topic using the `topic_url` from the matching direct child category returned by `discourse_categories(root_id=DISCOURSE_PARENT_CATEGORY_ID)`; do not derive a topic ID from a city name.
+
+The public About post is the only place for the city contact link. New city categories get this copy when provisioning creates them; provisioning leaves existing About posts untouched. The contact link preselects `meetup-admins` and leaves the message body empty. The About post itself tells the visitor to add `@meetup-organisers-{city}` as a recipient. Do not repeat that contact link in the invite, map-wide sections, or other city entries.
+
+Suggested About-post copy:
+
+> Welcome to Ansible meetups in {city}. New to Ansible or have you used it for years? You’re welcome here. See the [Meetup guide](https://docs.ansible.com/projects/meetup/en/latest/) for what to expect and ways to take part.
+>
+> Have a question about meetups in {city}, a talk idea, or time to help? Reply here to start a public conversation. For venue, sponsorship, or personal questions, [message the organisers privately]({contact_url}). Please add `@meetup-organisers-{city}` as a recipient.
+
+Create a city-specific prefilled Forum message URL manually with `urlencode`, then place that contact link in the public About post only. Do not place it on the map or in the city entry. The message body stays empty; the instruction to add the city group belongs in the About post. Use the verified Forum compose route and these values:
+
+```python
+from urllib.parse import urlencode
+
+parameters = {
+    "groupname": "meetup-admins",
+    "title": f"{city} — Meetup planning",
+}
+contact_url = f"https://forum.ansible.com/new-message?{urlencode(parameters)}"
+```
+
+Here, `city` is the display name and `slug` is the canonical lowercase city slug from `CITIES`. Keep the message body open-ended so the sender can add their context.
 
 ## Invite and data contract
 
@@ -66,6 +90,13 @@ The map generator must not make requests from the visitor’s browser to the For
 - Give the link an accessible name that includes the city. Preserve the existing city selection control so it can focus the map without opening the invite.
 - Keep search, region filtering, and directory selection usable by keyboard and touch. The directory remains available if map tiles fail.
 
+### Add the About-topic action
+
+- Read the category's `topic_url` from the complete `discourse_categories(root_id=DISCOURSE_PARENT_CATEGORY_ID)` result. Match the canonical city name and direct `parent_category_id`; validate the URL with `safe_discourse_url` before publishing it.
+- Keep the invite and About-topic links as separate actions. The invite joins the attendee group; the public topic invites questions, talk ideas, and offers to help, and contains the only private contact link.
+- Put the welcome and action copy in the public About post, including the instruction to add `@meetup-organisers-{city}` as a recipient. The contact link must preselect `meetup-admins` and leave the message body empty.
+- Never publish a guessed or placeholder topic ID as a working link.
+
 ### Handle city updates
 
 Follow [Add a city](adding-a-city.md) for approvals and registry changes. Each active `CityInfo` entry needs a stable lowercase ASCII slug, display name, country, region, IANA time zone, and paired latitude/longitude coordinates in WGS 84. The generator does not geocode locations; confirm coordinates independently and use a representative point for regional groups.
@@ -102,7 +133,7 @@ uv run zensical serve --dev-addr 127.0.0.1:8000
 
 Then open <http://127.0.0.1:8000/map.html>. HTTP serving avoids browser restrictions that can affect pages opened with `file://`.
 
-Review the generated diff before publishing. Confirm every active city has one correct join action, both the directory and map popup work, and no credentials or unrelated private data are present. The city invite URL itself is public and intentionally appears in the generated page.
+Review the generated diff before publishing. Confirm every active city has its correct invite and About-topic actions in both the directory and map popup, and no credentials or unrelated private data are present. Both Forum URLs are public and intentionally appear in the generated page.
 
 ## Acceptance checks
 
@@ -112,7 +143,7 @@ Review the generated diff before publishing. Confirm every active city has one c
 - Verify exact per-city title matching and the required group set.
 - Verify failure on missing and duplicate titles, bad group grants, role grants, invalid URLs, invalid expiry, and exhausted invites.
 - Verify a failed generation leaves the previous `docs/map.html` unchanged.
-- Verify the invite URL appears in both the city entry and map popup, while credentials and invite keys are not logged or embedded separately.
+- Verify the invite and About-topic URLs appear in both the city entry and map popup, while credentials and invite keys are not logged or embedded separately.
 - Verify search, region filtering, map/list selection, accessible names, and static-page behavior remain intact.
 
 Run focused tests and repository checks:

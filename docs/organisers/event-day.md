@@ -16,4 +16,6 @@
 
 ## Close the event
 
-Thank speakers, venue hosts, sponsors, volunteers, and attendees. Invite feedback and point people to the Forum topic for the recap and follow-up discussion. See the [during-event post templates](social_media_post_templates/during_event_post_templates.md).
+Thank speakers, venue hosts, sponsors, volunteers, and attendees. Invite people to share one question or suggestion in the Forum topic, and tell them where the recap and follow-up discussion will appear. Use the [during-event post templates](social_media_post_templates/during_event_post_templates.md) for a short reminder.
+
+You can say: **“Thanks for being here. Help us make the next meetup useful: reply to the event topic with one thing you learned or one question you still have. We’ll post the recap and next date there. If you’d like to help next time, tell us one small task you’d enjoy.”**

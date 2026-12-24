@@ -1,15 +1,12 @@
-Hello {recipient's name},
+Subject: Your Ansible {city} session is announced
 
-We have announced the event. Please review the Forum event topic at {forum_event_url} and let me know if you want anything edited.
+Hi {name},
 
-Feel free to promote the event on social media, and you can tag us :). The relevant social media handles are the following :
+Your session is now listed in the [Forum event topic]({forum_event_url}). Could you check your title, bio, and session summary and reply if you’d like us to change anything?
 
-- [LinkedIn group](https://www.linkedin.com/groups/4648083/)
-- [LinkedIn Ansible](https://www.linkedin.com/company/ansible/)
-- [Mastodon (over Fosstodon instance)](https://fosstodon.org/@ansible)
-- [Twitter](https://twitter.com/ansible)
+Please share the Forum topic with anyone who may be interested. If you’d like us to tag you in a social post, reply with the public handle you want us to use.
 
-See you at the event.
+Thanks again. We’re looking forward to your session.
 
-Thank you,
+Thanks,
 {your_name}

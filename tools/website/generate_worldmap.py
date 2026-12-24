@@ -29,12 +29,14 @@ if str(ROOT) not in sys.path:
 
 from tools.common.ansible_events_lib import (  # noqa: E402
     ApiError,
-    DISCOURSE_URL,
+    DISCOURSE_PARENT_CATEGORY_ID,
     INVITE_API_USERNAME,
     LUMA_CALENDAR_URL,
     WORLD_MAP_GROUP_NAME,
     WORLD_MAP_INVITE_DESCRIPTION_PREFIX,
+    discourse_categories,
     normalize_discourse_invite_url,
+    safe_discourse_url,
 )
 from tools.common.cities import CITIES, CityInfo  # noqa: E402
 from tools.common.reporting import discourse_get_json, parse_utc_timestamp, response_records  # noqa: E402
@@ -141,6 +143,27 @@ def fetch_world_map_invite_urls(cities: Sequence[CityInfo], *, now: dt.datetime 
     return invite_urls
 
 
+def fetch_city_about_topic_urls(cities: Sequence[CityInfo]) -> dict[str, str]:
+    """Fetch the public About topic URL for each direct city child of Events."""
+    categories = discourse_categories(root_id=DISCOURSE_PARENT_CATEGORY_ID, include_response_body=False)
+    about_topic_urls: dict[str, str] = {}
+    for city in cities:
+        matches = [
+            category
+            for category in categories
+            if category.get("parent_category_id") == DISCOURSE_PARENT_CATEGORY_ID
+            and isinstance(category.get("name"), str)
+            and category["name"].casefold() == city.city.casefold()
+        ]
+        if len(matches) != 1:
+            raise ApiError(f"City {city.city}: expected exactly one Forum category under Events, found {len(matches)}")
+        topic_url = matches[0].get("topic_url")
+        if not isinstance(topic_url, str) or not topic_url.strip():
+            raise ApiError(f"City {city.city}: Forum category is missing its About topic URL")
+        about_topic_urls[city.slug] = safe_discourse_url(topic_url)
+    return about_topic_urls
+
+
 def write_page_atomically(output: Path, page: str) -> None:
     """Replace generated HTML only after a complete page has been written."""
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -163,6 +186,7 @@ def write_page_atomically(output: Path, page: str) -> None:
 def generate_page(output: Path, *, cities: Sequence[CityInfo] = CITIES) -> int:
     """Validate invites, render the map, then replace the output file."""
     invite_urls = fetch_world_map_invite_urls(cities)
+    about_topic_urls = fetch_city_about_topic_urls(cities)
     locations = [
         {
             "slug": city.slug,
@@ -173,6 +197,7 @@ def generate_page(output: Path, *, cities: Sequence[CityInfo] = CITIES) -> int:
             "lat": city.latitude,
             "lon": city.longitude,
             "invite_url": invite_urls[city.slug],
+            "about_topic_url": about_topic_urls[city.slug],
         }
         for city in cities
     ]
@@ -229,8 +254,8 @@ a {{ color: var(--link); }}
 .controls {{ display: flex; gap: 10px; flex-wrap: wrap; margin: 18px 0; }}
 input, select {{ font: inherit; padding: 10px 12px; border: 1px solid #9aa4ae; border-radius: 4px; color: var(--ink); background: var(--surface); }}
 input {{ min-width: 230px; flex: 1; }}
-button, .subscribe {{ font: inherit; display: inline-block; padding: 7px 11px; border-radius: 4px; border: 1px solid var(--brand); background: color-mix(in srgb, var(--brand) 12%, var(--surface)); color: var(--ink); text-decoration: none; cursor: pointer; white-space: nowrap; }}
-button:hover, .subscribe:hover {{ background: color-mix(in srgb, var(--brand) 24%, var(--surface)); }}
+button, .subscribe, .about-link {{ font: inherit; display: inline-block; padding: 7px 11px; border-radius: 4px; border: 1px solid var(--brand); background: color-mix(in srgb, var(--brand) 12%, var(--surface)); color: var(--ink); text-decoration: none; cursor: pointer; white-space: nowrap; }}
+button:hover, .subscribe:hover, .about-link:hover {{ background: color-mix(in srgb, var(--brand) 24%, var(--surface)); }}
 button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible {{ outline: 3px solid var(--link); outline-offset: 2px; }}
 .controls label {{ display: flex; align-items: center; gap: 8px; }}
 .discovery-grid {{ display: flex; flex-direction: column; gap: 20px; }}
@@ -239,8 +264,9 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 #results {{ max-height: min(72vh, 780px); overflow: auto; border: 1px solid var(--line); border-radius: 4px; padding: 8px 12px; }}
 .region {{ border-bottom: 1px solid var(--line); padding: 8px 0; }}
 .region:last-child {{ border-bottom: 0; }}
-.region summary {{ font-weight: 700; cursor: pointer; font-size: 1.05rem; }}
-.country {{ margin: 12px 0 5px; font-size: .9rem; color: var(--muted); }}
+.region summary {{ cursor: pointer; }}
+.region summary h3 {{ display: inline; margin: 0; font-size: 1.25rem; line-height: 1.3; }}
+.country {{ margin: 12px 0 5px; color: var(--ink); font-size: 1.1rem; font-weight: 700; line-height: 1.35; }}
 .location-list {{ display: grid; gap: 7px; }}
 .location {{ display: flex; align-items: center; gap: 10px; width: 100%; min-height: 62px; padding: 8px; border: 1px solid var(--line); border-radius: 4px; background: var(--surface); }}
 .location.is-selected {{ border-color: var(--brand); box-shadow: 0 0 0 2px color-mix(in srgb, var(--brand) 28%, transparent); }}
@@ -250,9 +276,8 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .location-select strong {{ font-size: 1rem; }}
 .location-select span {{ color: var(--muted); }}
 .location-select small {{ color: var(--muted); font-family: "Red Hat Mono", monospace; font-size: .78rem; }}
-.subscribe {{ font-size: .8rem; padding: 6px 8px; }}
-.luma-subscribe-btn {{ display: inline-flex; align-items: center; gap: 6px; padding: 10px 18px; border: 0; border-radius: 8px; background: #c4121a; color: #fff; font-size: 15px; font-weight: 600; text-decoration: none; transition: background-color .2s ease, transform .1s ease; }}
-.luma-subscribe-btn:hover {{ background: #a80f16; color: #fff; transform: translateY(-1px); }}
+.subscribe, .about-link {{ font-size: .8rem; padding: 6px 8px; }}
+.about-link {{ margin-left: 6px; }}
 .community-links {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr)); gap: 12px; margin: 24px 0; }}
 .community-link {{ min-width: 0; padding: 16px; border: 1px solid var(--line); border-radius: 6px; background: color-mix(in srgb, var(--surface) 96%, var(--brand)); }}
 .community-link p {{ margin: 8px 0 0; font-size: .9rem; }}
@@ -260,9 +285,10 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 #map {{ height: min(72vh, 780px); min-height: 430px; border: 1px solid var(--line); border-radius: 4px; z-index: 0; }}
 .map-panel h2 {{ margin-top: 0; }}
 .map-note {{ font-size: .85rem; margin: .45em 0; }}
+#map-status.map-error {{ display: block; margin: 0 0 .65rem; padding: .75rem 1rem; border: 1px solid var(--line); border-left: .3rem solid var(--brand); border-radius: 4px; background: color-mix(in srgb, var(--surface) 92%, var(--brand)); color: var(--ink); font-size: 1rem; font-weight: 600; line-height: 1.5; }}
 .marker-count {{ font-weight: 700; align-self: center; }}
 .maplibregl-popup-content {{ color: var(--ink) !important; background: var(--surface) !important; font: inherit; }}
-.maplibregl-popup-content .subscribe {{ display: inline-block; margin-top: 8px; }}
+.maplibregl-popup-content .subscribe, .maplibregl-popup-content .about-link {{ display: inline-block; margin-top: 8px; }}
 .maplibregl-popup-close-button {{ color: var(--ink); background: transparent; font-size: 1.25rem; }}
 .maplibregl-popup-close-button:hover {{ background: transparent; }}
 .maplibregl-popup-anchor-bottom .maplibregl-popup-tip {{ border-top-color: var(--surface); }}
@@ -282,7 +308,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   .controls {{ display: grid; }}
   .controls input {{ min-width: 0; }}
   .location {{ align-items: flex-start; }}
-  .subscribe {{ white-space: normal; }}
+  .subscribe, .about-link {{ white-space: normal; }}
 }}
 </style>
 </head>
@@ -292,11 +318,19 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
     <h2 id="community-links-heading">Stay connected</h2>
     <div class="community-links">
       <article class="community-link">
+        <a class="subscribe" href="https://docs.ansible.com/projects/meetup/" target="_blank" rel="noopener noreferrer">Explore the Ansible Meetup guide</a>
+        <p>Find events, learn what to expect, and discover ways to take part.</p>
+      </article>
+      <article class="community-link">
+        <a class="subscribe" href="https://forum.ansible.com/c/events/8" target="_blank" rel="noopener noreferrer">See all events</a>
+        <p>Browse upcoming and past meetups in the Forum Events category.</p>
+      </article>
+      <article class="community-link">
         <a class="subscribe" href="https://forum.ansible.com/c/news/bullhorn/17" target="_blank" rel="noopener noreferrer">Subscribe to the Ansible Bullhorn</a>
         <p>Open the Bullhorn category, select the bell, then choose Watching.</p>
       </article>
       <article class="community-link">
-        <a class="luma-subscribe-btn" href="{LUMA_CALENDAR_URL}?utm_source=worldmap" target="_blank" rel="noopener noreferrer"><svg aria-hidden="true" focusable="false" width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M19 4h-1V2h-2v2H8V2H6v2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm0 16H5V10h14v10zm0-12H5V6h14v2z"/></svg>Follow on Luma</a>
+        <a class="subscribe" href="{LUMA_CALENDAR_URL}?utm_source=worldmap" target="_blank" rel="noopener noreferrer"><svg aria-hidden="true" focusable="false" width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M19 4h-1V2h-2v2H8V2H6v2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm0 16H5V10h14v10zm0-12H5V6h14v2z"/></svg>Follow on Luma</a>
         <p>The Ansible Community calendar shares some, but not all, Ansible events.</p>
       </article>
       <article class="community-link">
@@ -331,7 +365,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
     </section>
   </div>
 
-  <p class="subtle">Page data generated {html.escape(generated_at)}. Questions? Visit the <a href="{DISCOURSE_URL}/c/ansible-community/">Ansible Community Forum</a>.</p>
+  <p class="subtle">Page data generated {html.escape(generated_at)}. Visit the <a href="https://docs.ansible.com/projects/meetup/">Ansible Meetup guide</a> for help and ways to take part.</p>
 </main>
 <script id="meetup-data" type="application/json">{safe_json}</script>
 <script id="maplibre-script" defer src="{MAPLIBRE_JS_URL}"></script>
@@ -379,7 +413,7 @@ function featureCollection(rows) {{
     features: rows.map(location => ({{
       type: 'Feature',
       geometry: {{type: 'Point', coordinates: [location.lon, location.lat]}},
-      properties: {{slug: location.slug, city: location.city, country: location.country, invite_url: location.invite_url, selected: location.slug === selectedSlug}}
+      properties: {{slug: location.slug, city: location.city, country: location.country, invite_url: location.invite_url, about_topic_url: location.about_topic_url, selected: location.slug === selectedSlug}}
     }}))
   }};
 }}
@@ -391,6 +425,16 @@ function createJoinLink(location) {{
   link.rel = 'noopener noreferrer';
   link.setAttribute('aria-label', `Join the ${{location.city}} community`);
   link.textContent = `Join the ${{location.city}} community`;
+  return link;
+}}
+function createAboutLink(location) {{
+  const link = document.createElement('a');
+  link.className = 'about-link';
+  link.href = location.about_topic_url;
+  link.target = '_blank';
+  link.rel = 'noopener noreferrer';
+  link.setAttribute('aria-label', `Suggest a talk or offer to help in the ${{location.city}} community`);
+  link.textContent = 'Suggest a talk or offer to help';
   return link;
 }}
 function renderLocations() {{
@@ -419,16 +463,17 @@ function renderLocations() {{
     if (!regionRows.length) return;
     const details = document.createElement('details');
     details.className = 'region';
-    details.open = true;
     const summary = document.createElement('summary');
-    summary.textContent = `${{region}} · ${{regionRows.length}} locations`;
+    const regionHeading = document.createElement('h3');
+    regionHeading.textContent = `${{region}} · ${{regionRows.length}} locations`;
+    summary.append(regionHeading);
     details.append(summary);
 
     [...new Set(regionRows.map(location => location.country))].sort().forEach(country => {{
       const countryRows = regionRows
         .filter(location => location.country === country)
         .sort((first, second) => first.city.localeCompare(second.city));
-      const heading = document.createElement('h3');
+      const heading = document.createElement('h4');
       heading.className = 'country';
       heading.textContent = `${{country}} · ${{countryRows.length}}`;
       details.append(heading);
@@ -450,7 +495,7 @@ function renderLocations() {{
         timezone.textContent = formatTimezone(location.timezone);
         select.append(city, country, timezone);
         select.addEventListener('click', () => selectLocation(location.slug));
-        card.append(select, createJoinLink(location));
+        card.append(select, createJoinLink(location), createAboutLink(location));
         grid.append(card);
       }});
       details.append(grid);
@@ -505,8 +550,7 @@ function addMeetupLayers() {{
 }}
 function initializeMap() {{
   if (typeof maplibregl === 'undefined') {{
-    document.getElementById('map').hidden = true;
-    document.getElementById('map-status').textContent = 'The interactive map is unavailable. Search or browse the locations below.';
+    showMapFailure('The map library could not load. Try reloading the page. You can still search or browse the locations below.');
     return;
   }}
   const mapStyles = document.createElement('link');
@@ -514,10 +558,15 @@ function initializeMap() {{
   mapStyles.href = '{MAPLIBRE_CSS_URL}';
   mapStyles.addEventListener('load', startMap, {{once: true}});
   mapStyles.addEventListener('error', () => {{
-    document.getElementById('map').hidden = true;
-    document.getElementById('map-status').textContent = 'The map styles could not load. Search or browse the locations below.';
+    showMapFailure('The map styles could not load. Try reloading the page. You can still search or browse the locations below.');
   }}, {{once: true}});
   document.head.append(mapStyles);
+}}
+function showMapFailure(message) {{
+  document.getElementById('map').hidden = true;
+  const status = document.getElementById('map-status');
+  status.classList.add('map-error');
+  status.textContent = message;
 }}
 function startMap() {{
   try {{
@@ -527,13 +576,12 @@ function startMap() {{
     map.addControl(new maplibregl.NavigationControl(), 'top-right');
     map.addControl(new maplibregl.FullscreenControl(), 'top-right');
   }} catch (error) {{
-    document.getElementById('map').hidden = true;
-    document.getElementById('map-status').textContent = 'The interactive map could not be started. Search or browse the locations below.';
+    showMapFailure('The map could not start. WebGL may be disabled or unavailable in this browser. Try enabling WebGL or using another browser, then reload. You can still search or browse the locations below.');
     return;
   }}
   map.on('style.load', addMeetupLayers);
   map.on('error', () => {{
-    if (!mapReady) document.getElementById('map-status').textContent = 'The map could not load. Search or browse the locations below.';
+    if (!mapReady) showMapFailure('The map could not load. Check your connection and try reloading the page. You can still search or browse the locations below.');
   }});
   map.on('click', event => {{
     const layers = ['meetup-clusters', 'meetup-cluster-count', 'meetup-points'].filter(layer => map.getLayer(layer));
@@ -551,7 +599,7 @@ function startMap() {{
     city.textContent = location.city;
     const country = document.createElement('div');
     country.textContent = location.country;
-    popup.append(city, country, createJoinLink(location));
+    popup.append(city, country, createJoinLink(location), createAboutLink(location));
     new maplibregl.Popup({{offset: 12}}).setLngLat(feature.geometry.coordinates).setDOMContent(popup).addTo(map);
   }});
   map.on('mousemove', event => {{

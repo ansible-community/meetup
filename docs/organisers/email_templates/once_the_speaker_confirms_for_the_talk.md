@@ -1,26 +1,24 @@
-Hello {recipient's name},
+Subject: A few details for your Ansible {city} session
 
-Thank you for confirming the workshop/talk/hands-on. Your session will truly benefit the group.
+Hi {name},
 
+Thanks for agreeing to speak at Ansible {city}. We’re glad you’ll be sharing your experience.
 
-Now to plan the session can you please provide the following information, whichever you are okay in sharing with the public.
+When you have a moment, could you send us the details below? We’ll use them to prepare the Forum event post and help attendees know what to expect.
 
-1. Your full name or the name you prefer to be called by the community.
-2. The pronoun you are comfortable with.
-3. Your introduction (a short bio).
-4. Title of the workshop/talk/hands-on
-5. Short description of the workshop/talk/hands-on
-6. The duration of your talk.
-7. The name of your organization, if you are comfortable sharing it with the public.
-8. Are you okay if I tag you on Social media? Please share your social media handles (Mastodon, Linkedin, and Twitter) if you are comfortable.
-9. The Ansible community uses Matrix as the main communication platform. Please join us on the [Ansible Social](https://matrix.to/#/#social:ansible.com) channel so we can introduce you and share details about your session with the community.
-10. Can we share your Matrix username and social media handles in the Forum event topic? It will be helpful for the attendees and broader community members to communicate with you.
+- **Name to use:** your full name or the name you prefer
+- **Forum username:** if you’d like us to link to your Forum profile
+- **Session title and summary:** a few sentences about what you’ll cover and what people will take away
+- **Bio:** a short introduction for the event post
+- **Length:** how much time you need, including questions
+- **Audience level and prerequisites:** who the session is for and what attendees should know
+- **Optional promotion details:** pronouns, organisation, and social media handles you are happy for us to share
+- **Session needs:** demo, workshop, A/V, or access requirements; tell us privately if you prefer
 
-We look forward to hearing all the details about your session. Remember that there's no pressure to share information and, if you'd rather not, please just let us know.
+Please share only the public details you’re comfortable having in the [Forum event topic]({forum_event_url}). You can send anything private by replying directly to this email. We’ll confirm the wording with you before it goes live.
 
-We look forward to hearing from you soon.
+If you’re still shaping the session, a rough idea is enough. We can work through the format together.
 
-Thank you,
-
+Thanks,
 {your_name}
-
+Ansible {city} Meetup organiser
