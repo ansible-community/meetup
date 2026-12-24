@@ -38,6 +38,10 @@ For Meetup Pro migration and World Map invites, provisioning reconciles distinct
 
 City attendee groups and both source-tracking groups have group visibility and member-list visibility set to staff-only (level 3). The invite links grant group membership only; they do not grant moderator or administrator privileges. The attendee groups do not receive category permissions; city event-category access is granted to that city's organiser group separately.
 
+Every `meetup-organisers-{city}` group allows messages from **Everyone** (`messageable_level=99`). This lets a newcomer contact local organisers without joining a private group first. Provisioning reconciles this setting on existing city groups as well as newly created ones; the message link preselects `meetup-admins` and tells the sender to add the city group too.
+
+When provisioning creates a new city category, its About topic is seeded with a short welcome, a Meetup guide link, public prompts for questions, talk ideas, and offers to help, plus a private organiser contact link. The instruction to add `@meetup-organisers-{city}` as a recipient is in the About post, not the prefilled message body. Existing category descriptions/About posts are treated as manual content and left unchanged.
+
 Invite reconciliation reads every pending-invite page before creating links, and serializes runs from the same checkout. Reuse requires an exact group grant set for either source. If it reports duplicate descriptions or conflicting group settings, stop and resolve those invites in Forum before rerunning; it will not create another link or invalidate existing links automatically. Avoid running provisioning concurrently from separate checkouts.
 
 To update existing Meetup Pro and World Map invite links owned by `gundalow` to the current expiry date, first preview exact registered-city title matches, then apply the update explicitly:

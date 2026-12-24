@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import importlib
 import math
+import re
 from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlparse
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -2722,6 +2724,47 @@ class TestProvisioningPermissions:
         assert london_plan.organiser_group_name == "meetup-organisers-london"
         assert london_plan.attendee_group_name == "meetup-attendee-london"
 
+    def test_city_organiser_group_allows_messages_from_everyone(self):
+        from tools.environment import provision_environment
+
+        london = next(city for city in provision_environment.CITIES if city.slug == "london")
+        settings = provision_environment.CityForumPlan(city=london).organiser_group_settings()
+
+        assert settings["messageable_level"] == provision_environment.GROUP_MESSAGEABLE_EVERYONE
+        assert settings["messageable_level"] == 99
+
+    def test_group_reconciliation_updates_organiser_messageable_level(self, monkeypatch):
+        from tools.environment import provision_environment
+
+        requests = []
+
+        def request(method, endpoint, payload=None):
+            requests.append((method, endpoint, payload))
+            if method == "GET":
+                return {"group": {"messageable_level": 0}}
+            if method == "PUT":
+                return {"group": {"messageable_level": provision_environment.GROUP_MESSAGEABLE_EVERYONE}}
+            raise AssertionError(f"Unexpected Discourse request: {method} {endpoint}")
+
+        monkeypatch.setattr(provision_environment, "discourse_req", request)
+        provision_environment.reconcile_discourse_group(
+            "meetup-organisers-london",
+            12,
+            {"messageable_level": provision_environment.GROUP_MESSAGEABLE_EVERYONE},
+        )
+
+        assert requests == [
+            ("GET", "groups/by-id/12.json", None),
+            (
+                "PUT",
+                "groups/12.json",
+                {
+                    "group": {"messageable_level": provision_environment.GROUP_MESSAGEABLE_EVERYONE},
+                    "update_existing_users": "true",
+                },
+            ),
+        ]
+
     def test_group_reconciliation_updates_tracking_with_one_read(self, monkeypatch):
         from tools.environment import provision_environment
 
@@ -2887,10 +2930,44 @@ class TestProvisioningPermissions:
             "meetup-organisers-london": provision_environment.CATEGORY_PERMISSION_FULL,
         }
         assert update["moderating_group_ids"] == [9]
+        assert "description" not in update
+        assert current["description"] == "Old description"
         assert sum(method == "GET" for method, _, _ in requests) == 2
         messages = [record.getMessage() for record in caplog.records]
         assert "London" in messages
         assert "  🟡 Events > London: Updated" in messages
+
+    def test_new_city_category_about_text_has_actions_and_keeps_instruction_out_of_message_body(self, monkeypatch):
+        from tools.environment import provision_environment
+        from tools.common.ansible_events_lib import get_city
+
+        plan = provision_environment.CityForumPlan(city=get_city("london"), organiser_group_id=9)
+        requests = []
+
+        def request(method, endpoint, payload=None):
+            requests.append((method, endpoint, payload))
+            if method == "POST" and endpoint == "categories.json":
+                return {"category": {"id": 51, "topic_url": "/t/about-london-category/151"}}
+            if method == "PUT" and endpoint == "t/151/make_unlisted.json":
+                return {}
+            raise AssertionError(f"Unexpected Discourse request: {method} {endpoint}")
+
+        monkeypatch.setattr(provision_environment, "discourse_req", request)
+        assert provision_environment.ensure_city_category_exists(plan, [])
+        description = next(payload["description"] for method, endpoint, payload in requests if method == "POST")
+
+        assert "Welcome to Ansible meetups in London" in description
+        assert "Reply here to start a public conversation" in description
+        assert "Please add @meetup-organisers-london as a recipient." in description
+        contact_match = re.search(r"\[message the organisers privately\]\(([^)]+)\)", description)
+        assert contact_match is not None
+        contact = urlparse(contact_match.group(1))
+        assert contact.path == "/new-message"
+        assert parse_qs(contact.query) == {
+            "groupname": ["meetup-admins"],
+            "title": ["London — Meetup planning"],
+        }
+        assert requests[-1][0:2] == ("PUT", "t/151/make_unlisted.json")
 
     def test_organizer_access_is_removed_everywhere_except_own_subcategory(self, monkeypatch):
         from tools.environment import provision_environment
@@ -3168,6 +3245,7 @@ class TestForumFirstEventCreation:
         assert event_patch["date_to"] == "2027-02-24T21:00:00Z"
         assert event_patch["plugins"] == [create_event.PRETIX_DISCOURSE_AUTH_PLUGIN, "pretix_other_plugin"]
         event_settings = next(call[1] for call in requests if call[0] == "SETTINGS")
+        organiser_message_url = create_event._organiser_message_url("london", "london-feb-2027")
         assert event_settings["invoice_address_asked"] is False
         assert event_settings["attendee_names_asked"] is True
         assert event_settings["attendee_names_required"] is True
@@ -3180,10 +3258,13 @@ class TestForumFirstEventCreation:
                 "- **Join in:** [Reply to the event post]"
                 "(https://forum.ansible.com/t/ansible-london-feb-2027/12345). What would you like to learn about "
                 "Ansible?\n"
-                "- **Would you like to speak?** We need meetup speakers. Share an Ansible tip, demo, or short talk. "
-                "Reply to the post with your idea.\n"
+                "- **Would you like to speak?** Share an Ansible tip, demo, or short talk for this or a future meetup. "
+                "Rough ideas are welcome; reply to the post and we’ll help shape them.\n"
                 "- **Invite others:** [Share the event post]"
                 "(https://forum.ansible.com/t/ansible-london-feb-2027/12345).\n\n"
+                "New to Ansible or a long-time user? You’re welcome. Check the event post for each session’s level and "
+                "prerequisites. For personal access needs, "
+                f"[message the organisers privately]({organiser_message_url}).\n\n"
                 "New to the Ansible Forum?\n\n"
                 "- [Read the welcome post]"
                 "(https://forum.ansible.com/t/welcome-to-the-ansible-community/5)\n"
@@ -3223,6 +3304,7 @@ class TestForumFirstEventCreation:
                 "start": sync_luma.datetime(2027, 2, 24, 18, 0),
                 "end": sync_luma.datetime(2027, 2, 24, 21, 0),
                 "name": "Ansible London: Feb 2027",
+                "city": create_event.get_city("london"),
                 "timezone": "Europe/London",
                 "url": "https://forum.ansible.com/t/ansible-london-feb-2027/12345",
             },
@@ -3248,6 +3330,7 @@ class TestForumFirstEventCreation:
         )
         # Model a post that still has both obsolete generated share sections.
         raw = raw.split("### Accessibility and getting there", maxsplit=1)[0].rstrip()
+        raw += "\n\n<!-- organiser message link pending -->\n"
         raw += "\n\n### Share\n\nOld plain-text share copy.\n\n### Share this event\n\nOld broken social links.\n"
         luma_url = "https://luma.com/ansible-london"
         raw += (
@@ -3271,6 +3354,13 @@ class TestForumFirstEventCreation:
         assert "Old broken social links" not in updated
         pretix_url = "https://rsvp.ansible.com/ansible-meetups/london-feb-2027/"
         assert f"[RSVP via Pretix]({pretix_url})" in updated
+        assert "organiser message link pending" not in updated
+        assert (
+            "[Message the organisers privately]("
+            + create_event._organiser_message_url("london", "london-feb-2027")
+            + ")"
+        ) in updated
+        assert "Example after provisioning:" not in updated
         assert updated.count(sync_luma.FOOTER_START) == 1
         metadata = create_event.parse_event_metadata(updated)
         assert metadata["luma_url"] == luma_url
@@ -3356,6 +3446,14 @@ class TestForumFirstEventCreation:
         assert "**Venue:** Community Hall" in markdown
         assert "Reply with a title and abstract" in markdown
         assert "Pretix registration link will be added after review." in markdown
+        assert "Looking for another meetup?" in markdown
+        assert "https://forum.ansible.com/c/events/8" in markdown
+        assert "Forum account:" in markdown
+        assert "most Ansible Community events have moved from Meetup Pro" in markdown
+        assert "Would you like to share your story at this or a future meetup?" in markdown
+        assert "Coming on your own?" not in markdown
+        assert "https://forum.ansible.com/tag/event-slides/440" in markdown
+        assert markdown.count("organiser message link pending") == 1
 
     def test_local_event_time_rejects_offsets_and_end_must_follow_start(self):
         from tools.events import create_event
