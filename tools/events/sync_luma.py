@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from textwrap import wrap
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from tools.common.ansible_events_lib import (
@@ -22,7 +22,18 @@ from tools.common.ansible_events_lib import (
     DISCOURSE_MAX_PAGES,
     DISCOURSE_PARENT_CATEGORY_ID,
     DISCOURSE_URL,
+    LUMA_CALENDAR_AVATAR_URL,
+    LUMA_CALENDAR_DESCRIPTION,
+    LUMA_CALENDAR_EVENT_DEFAULTS,
+    LUMA_CALENDAR_NAME,
+    LUMA_CALENDAR_TINT_COLOR,
     LUMA_CALENDAR_URL,
+    LUMA_CALENDAR_WEBSITE,
+    LUMA_CALENDAR_YOUTUBE_HANDLE,
+    LUMA_DEFAULT_EVENT_COVER_URL,
+    LUMA_EVENT_THEME,
+    LUMA_EVENT_TINT_COLOR,
+    LUMA_STANDARD_PAGE_THEME_VALUES,
     LumaApiClient,
     ApiError,
     discourse_categories,
@@ -31,6 +42,8 @@ from tools.common.ansible_events_lib import (
     discourse_topic_is_public,
     get_city,
     luma_calendar_ids,
+    luma_coordinate_is_valid,
+    luma_event_page_appearance,
     iter_luma_pages,
     logger,
     nested_dicts,
@@ -49,6 +62,13 @@ LUMA_CALENDAR_EVENTS_PATH = "/v1/calendars/events/list"
 LUMA_EVENT_DETAILS_PATH = "/v1/events/get"
 LUMA_EVENT_CREATE_PATH = "/v1/events/create"
 LUMA_EVENT_UPDATE_PATH = "/v1/events/update"
+LUMA_CALENDAR_GET_PATH = "/v1/calendars/get"
+LUMA_CALENDAR_UPDATE_PATH = "/v1/calendars/update"
+LUMA_CALENDAR_EVENT_TAGS_PATH = "/v1/calendars/event-tags/list"
+LUMA_CALENDAR_EVENT_TAG_CREATE_PATH = "/v1/calendars/event-tags/create"
+LUMA_CALENDAR_EVENT_TAG_APPLY_PATH = "/v1/calendars/event-tags/apply"
+LUMA_CALENDAR_EVENT_TAG_UNAPPLY_PATH = "/v1/calendars/event-tags/unapply"
+LUMA_EVENT_TAG_COLORS = {"in-person": "barney", "virtual": "yellow"}
 LUMA_EVENT_PLATFORMS = ("luma", "external")
 LUMA_EVENT_ACCESS_LEVELS = ("manage", "view")
 FOOTER_START = "<!-- luma-sync:start -->"
@@ -93,6 +113,7 @@ class ForumEvent:
     source_managed: bool = False
     forum_is_public: bool | None = None
     luma_is_public: bool | None = None
+    topic_tags: frozenset[str] = frozenset()
     forum_category_id: int | None = None
     source_error: str | None = None
     action: str = ""
@@ -585,6 +606,7 @@ def _topic_event(row: dict[str, Any], topic: dict[str, Any], raw: str) -> ForumE
         can_edit=post.get("can_edit") if isinstance(post.get("can_edit"), bool) else None,
         pretix_url=pretix_url,
         location_json=location_json,
+        topic_tags=frozenset(tag_values),
         source_managed=source_managed,
         luma_url=saved_luma_url,
         source_error=source_error,
@@ -620,6 +642,11 @@ def _event_url(event: dict[str, Any], event_id: str | None) -> str | None:
     return f"https://luma.com/event/{event_id}" if event_id else None
 
 
+def _luma_page_appearance(url: str | None) -> dict[str, str] | None:
+    """Read theme/tint from Luma's embedded event-page data when available."""
+    return luma_event_page_appearance(url) if isinstance(url, str) else None
+
+
 def _normalized_luma_url(value: Any) -> str | None:
     """Normalize a public Luma URL for comparison with calendar inventory entries."""
     if not isinstance(value, str):
@@ -647,6 +674,87 @@ def _event_matches_url(event: dict[str, Any], url: str) -> bool:
     return isinstance(slug, str) and _normalized_luma_url(f"https://luma.com/{slug}") == expected
 
 
+def _forum_event_format_tags(event: ForumEvent) -> set[str] | None:
+    """Return attendee-facing modality tags supported by explicit Forum event data."""
+    tags: set[str] = set()
+    if event.topic_tags & {"virtual-event", "virtual"}:
+        tags.add("virtual")
+    if "in-person" in event.topic_tags:
+        tags.add("in-person")
+    if "hybrid" in event.topic_tags:
+        tags.update(("in-person", "virtual"))
+    if tags:
+        return tags
+
+    if isinstance(event.location_json, dict):
+        location_type = event.location_json.get("type")
+        if location_type in {"google", "lookup", "manual"}:
+            return {"in-person"}
+        if location_type in {"meeting", "virtual"}:
+            return {"virtual"}
+    if not event.location:
+        return None
+    location = event.location.strip()
+    if location.startswith(("https://", "http://")):
+        return {"virtual"}
+    normalized_location = re.sub(r"[\s.!]+", " ", location.casefold()).strip()
+    if normalized_location in {"online", "online event", "virtual", "virtual event", "remote"}:
+        return {"virtual"}
+    if re.search(r"\b(online|virtual|zoom|teams|webinar|remote)\b", normalized_location):
+        return {"virtual"}
+    if normalized_location in {"", "tba", "tbd", "to be announced", "to be confirmed", "unknown"}:
+        return None
+    return {"in-person"}
+
+
+def _luma_event_tag_names(event: dict[str, Any]) -> set[str]:
+    """Read event tag names from a calendar event inventory entry."""
+    tags = event.get("tags")
+    if not isinstance(tags, list):
+        return set()
+    return {value.casefold() for tag in tags if isinstance(tag, dict) and isinstance((value := tag.get("name")), str)}
+
+
+def _sync_luma_format_tags(event: ForumEvent) -> None:
+    """Reconcile only the in-person/virtual Luma tags from Forum event data."""
+    desired = _forum_event_format_tags(event)
+    if desired is None:
+        logger.info("format_tags status=skipped forum_topic_id=%d reason=source_format_unknown", event.topic_id)
+        return
+    if not event.luma_event_id:
+        raise ApiError(f"Forum topic {event.topic_id} has no Luma event ID for format-tag reconciliation")
+    response = luma_req("GET", LUMA_CALENDAR_EVENT_TAGS_PATH)
+    entries = response.get("entries")
+    if not isinstance(entries, list) or response.get("has_more") is not False:
+        raise ApiError("Luma event-tag inventory is incomplete or malformed; refusing format-tag changes")
+    existing_names = {
+        item.get("name", "").casefold()
+        for item in entries
+        if isinstance(item, dict) and isinstance(item.get("name"), str)
+    }
+    for name in sorted(desired - existing_names):
+        color = LUMA_EVENT_TAG_COLORS.get(name)
+        if color is None:
+            raise ApiError(f"No configured Luma color for format tag {name!r}")
+        luma_req("POST", LUMA_CALENDAR_EVENT_TAG_CREATE_PATH, payload={"name": name, "color": color})
+    for name in sorted(desired):
+        result = luma_req(
+            "POST",
+            LUMA_CALENDAR_EVENT_TAG_APPLY_PATH,
+            payload={"tag": name, "event_ids": [event.luma_event_id]},
+        )
+        if result.get("skipped_count") != 0:
+            raise ApiError(f"Luma did not apply the {name!r} format tag to event {event.luma_event_id}")
+    for name in sorted({"in-person", "virtual"} - desired):
+        result = luma_req(
+            "POST",
+            LUMA_CALENDAR_EVENT_TAG_UNAPPLY_PATH,
+            payload={"tag": name, "event_ids": [event.luma_event_id]},
+        )
+        if result.get("skipped_count") != 0:
+            raise ApiError(f"Luma did not reconcile the {name!r} format tag on event {event.luma_event_id}")
+
+
 def _lookup_luma_by_url(url: str, inventory: list[dict[str, Any]]) -> dict[str, Any] | None:
     """Resolve a saved public Luma URL, then restrict the result to our calendar inventory."""
     response = luma_req("GET", LUMA_ENTITY_LOOKUP_PATH, params={"slug": url})
@@ -665,6 +773,20 @@ def _linked_luma_url(raw: str) -> str | None:
     return match.group(0) if match else None
 
 
+def _canonical_luma_url(value: str) -> str | None:
+    """Drop tracking parameters from a Luma URL before storing or matching it."""
+    parsed = urlparse(value.strip())
+    if parsed.scheme != "https" or parsed.hostname not in {"luma.com", "www.luma.com", "lu.ma"}:
+        return None
+    return urlunparse((parsed.scheme, parsed.netloc, parsed.path.rstrip("/"), "", "", ""))
+
+
+def _forum_tracked_luma_url(value: str) -> str:
+    """Add Forum attribution to the attendee-facing Luma link."""
+    parsed = urlparse(value)
+    return urlunparse((parsed.scheme, parsed.netloc, parsed.path, parsed.params, "utm_source=forum", ""))
+
+
 def _footer_content(raw: str) -> str:
     start = raw.find(FOOTER_START)
     end = raw.find(FOOTER_END)
@@ -674,7 +796,8 @@ def _footer_content(raw: str) -> str:
 
 
 def _replace_footer(raw: str, luma_url: str) -> str:
-    footer = f"{FOOTER_START}\n\nAlso listed on Luma: [View the event]({luma_url})\n\n{FOOTER_END}"
+    tracked_url = _forum_tracked_luma_url(luma_url)
+    footer = f"{FOOTER_START}\n\nAlso listed on Luma: [View the event]({tracked_url})\n\n{FOOTER_END}"
     start = raw.find(FOOTER_START)
     end = raw.find(FOOTER_END)
     if start >= 0 and end >= start:
@@ -818,7 +941,7 @@ def build_candidates(
             candidate.action, candidate.reason = "skip", "Forum Luma metadata and footer identify different events"
             candidates.append(candidate)
             continue
-        candidate.luma_url = footer_luma_url or candidate.luma_url
+        candidate.luma_url = candidate.luma_url or (_canonical_luma_url(footer_luma_url) if footer_luma_url else None)
         matches = [item for item in luma_events if _description_links_topic(item, candidate.topic_id)]
         if len(matches) > 1:
             candidate.action, candidate.reason = "skip", "multiple Luma events link to this Forum topic"
@@ -888,24 +1011,40 @@ def build_candidates(
         elif not candidate.luma_event_id:
             candidate.action, candidate.reason = "skip", "linked Luma event ID is unavailable"
         else:
+            inventory_event = candidate.existing_luma
             candidate.existing_luma = _luma_event_details(candidate.luma_event_id)
+            if "tags" not in candidate.existing_luma and isinstance(inventory_event.get("tags"), list):
+                candidate.existing_luma["tags"] = inventory_event["tags"]
             differences = _luma_event_changes(candidate, candidate.existing_luma)
+            appearance = _luma_page_appearance(_event_url(candidate.existing_luma, candidate.luma_event_id))
+            if appearance is not None:
+                if appearance["theme"].casefold() not in LUMA_STANDARD_PAGE_THEME_VALUES:
+                    differences.append(f"Theme: page reports {appearance['theme']!r}; expected standard")
+                if appearance["tint_color"].casefold() != LUMA_EVENT_TINT_COLOR.casefold():
+                    differences.append(
+                        f"Tint: page reports {appearance['tint_color']}; expected {LUMA_EVENT_TINT_COLOR}"
+                    )
             schedule_changed = any(change.partition(":")[0] in {"Start", "End", "Timezone"} for change in differences)
-            visibility_changed = any(change.partition(":")[0] == "Visibility" for change in differences)
             if not differences:
                 if not candidate.luma_url:
                     candidate.luma_url = _event_url(candidate.existing_luma, candidate.luma_event_id)
-                if not _footer_content(candidate.raw) or _linked_luma_url(candidate.raw) != candidate.luma_url:
+                if not candidate.luma_url:
+                    base_action, base_reason = "skip", "linked Luma event has no recoverable public URL"
+                elif not _footer_content(candidate.raw) or _linked_luma_url(candidate.raw) != _forum_tracked_luma_url(
+                    candidate.luma_url
+                ):
                     base_action, base_reason = "link", "Luma details match; Forum backlink footer is missing"
                 else:
                     base_action, base_reason = "no-op", "Luma event already matches"
+                    if appearance is None:
+                        base_reason += "; theme/tint could not be verified"
             else:
                 changed_fields = ", ".join(change.split(":", 1)[0] for change in differences)
                 base_action, base_reason = "update", f"Luma fields differ: {changed_fields}"
             if (
                 candidate.outside_window
                 and base_action in {"create", "update", "link"}
-                and not (base_action == "update" and (schedule_changed or visibility_changed))
+                and not (base_action == "update" and schedule_changed)
             ):
                 candidate.action, candidate.reason = "skip", "outside date window"
                 candidate.age_override_action = base_action
@@ -948,15 +1087,63 @@ def _format_event_time(value: datetime | None) -> str:
 def _luma_location_label(event: dict[str, Any]) -> str:
     location = event.get("geo_address_json")
     if isinstance(location, dict):
-        address = location.get("address")
+        address = location.get("address", location.get("query"))
         if isinstance(address, str) and address:
             return address
-        place_id = location.get("place_id")
+        place_id = location.get("google_maps_place_id", location.get("place_id"))
         if isinstance(place_id, str) and place_id:
             return f"Google place {place_id}"
         return str(location.get("type") or "in-person location")
     meeting_url = event.get("meeting_url")
     return meeting_url if isinstance(meeting_url, str) and meeting_url else "(not set)"
+
+
+def _luma_has_map_pin(event: dict[str, Any]) -> bool:
+    return luma_coordinate_is_valid(event.get("coordinate"))
+
+
+def _luma_location_address_matches(source_address: Any, target: dict[str, Any]) -> bool:
+    """Match Forum location text against either Luma address representation."""
+    if not isinstance(source_address, str):
+        return False
+    location = target.get("geo_address_json")
+    if not isinstance(location, dict):
+        return False
+    expected = source_address.strip().casefold()
+    return any(
+        isinstance(value, str) and value.strip().casefold() == expected
+        for value in (location.get("address"), location.get("full_address"), location.get("query"))
+    )
+
+
+def _luma_location_matches(source: ForumEvent, target: dict[str, Any]) -> bool:
+    """Check whether the current venue matches the source and has a usable map pin."""
+    current_location = target.get("geo_address_json")
+    if source.location_json is not None:
+        if source.location_json == current_location and _luma_has_map_pin(target):
+            return True
+        source_address = source.location_json.get("address", source.location_json.get("query"))
+        source_place_id = source.location_json.get("place_id", source.location_json.get("google_maps_place_id"))
+        current_place_id = (
+            current_location.get("google_maps_place_id", current_location.get("place_id"))
+            if isinstance(current_location, dict)
+            else None
+        )
+        if (
+            isinstance(source_place_id, str)
+            and source_place_id
+            and current_place_id == source_place_id
+            and _luma_has_map_pin(target)
+        ):
+            return True
+        return _luma_location_address_matches(source_address, target) and _luma_has_map_pin(target)
+    if source.location and source.location.startswith(("https://", "http://")):
+        return target.get("meeting_url") == source.location
+    if source.location:
+        if _forum_event_format_tags(source) is None:
+            return current_location is None and target.get("meeting_url") is None
+        return _luma_location_address_matches(source.location, target) and _luma_has_map_pin(target)
+    return target.get("meeting_url") is None and target.get("geo_address_json") is None
 
 
 def _description_display(value: Any) -> str:
@@ -1052,28 +1239,41 @@ def _luma_event_changes(source: ForumEvent, target: dict[str, Any]) -> list[str]
     if target.get("timezone") != source.timezone:
         changes.append(f"Timezone: {_short_value(target.get('timezone'))} → {_short_value(source.timezone)}")
 
-    if source.location_json:
-        if target.get("geo_address_json") != source.location_json:
-            desired_location = {"geo_address_json": source.location_json}
-            changes.append(
-                f"Location: {_short_value(_luma_location_label(target))} → "
-                f"{_short_value(_luma_location_label(desired_location))}"
-            )
-    elif source.location and source.location.startswith(("https://", "http://")):
-        if target.get("meeting_url") != source.location:
-            changes.append(f"Location: {_short_value(_luma_location_label(target))} → {_short_value(source.location)}")
-    elif source.location and not source.location_json:
-        current_location = target.get("geo_address_json")
-        if not isinstance(current_location, dict) or current_location.get("address") != source.location:
-            changes.append(f"Location: {_short_value(_luma_location_label(target))} → {_short_value(source.location)}")
+    if not _luma_location_matches(source, target):
+        expected_geo = expected.get("geo_address_json")
+        desired_location = (
+            _luma_location_label({"geo_address_json": expected_geo})
+            if isinstance(expected_geo, dict)
+            else expected.get("meeting_url")
+        )
+        details = f"{_short_value(_luma_location_label(target))} → {_short_value(desired_location)}"
+        if not _luma_has_map_pin(target) and (source.location or source.location_json):
+            details += " (map pin missing)"
+        changes.append(f"Location: {details}")
 
     current_description = target.get("description_md")
     proposed_description = expected["description_md"]
     if _description_comparison_key(current_description) != _description_comparison_key(proposed_description):
         changes.append("Description: content differs (see readable diff)")
-    for key, label in (("visibility", "Visibility"), ("registration_open", "Registration open")):
+    for key, label in (("registration_open", "Registration open"),):
         if target.get(key) != expected[key]:
             changes.append(f"{label}: {_short_value(target.get(key))} → {_short_value(expected[key])}")
+    for key, label in (("theme", "Theme"), ("tint_color", "Tint"), ("show_guest_list", "Public guest list")):
+        if key in target and target[key] != expected[key]:
+            changes.append(f"{label}: {_short_value(target.get(key))} → {_short_value(expected[key])}")
+    if target.get("cover_url") != expected["cover_url"]:
+        changes.append("Cover image: not the default Ansible logo")
+    feedback_email = target.get("feedback_email")
+    current_feedback_enabled = feedback_email.get("enabled") if isinstance(feedback_email, dict) else None
+    if current_feedback_enabled is not False:
+        changes.append("Feedback email: enabled or unset → disabled")
+    expected_tags = _forum_event_format_tags(source)
+    if expected_tags is not None:
+        current_tags = _luma_event_tag_names(target) & {"in-person", "virtual"}
+        if current_tags != expected_tags:
+            current_label = ", ".join(sorted(current_tags)) or "(none)"
+            expected_label = ", ".join(sorted(expected_tags))
+            changes.append(f"Format tags: {current_label} → {expected_label}")
     return changes
 
 
@@ -1097,6 +1297,9 @@ def _print_plan(
             reason = "selected with age override"
         print(f"\n## {event.topic_id} — {event.title}")
         print(f"Type: {event.event_type}")
+        format_tags = _forum_event_format_tags(event)
+        if format_tags is not None:
+            print("Forum format tags: " + ", ".join(sorted(format_tags)))
         print(f"Action: {action}")
         if event.luma_url:
             print(f"Luma URL: {event.luma_url}")
@@ -1184,6 +1387,60 @@ def _confirm_apply() -> bool:
     return input("\nApply the selected plan to Luma and update Forum posts? [y/N] ").strip().lower() == "y"
 
 
+def _desired_calendar_settings() -> dict[str, Any]:
+    """Return the calendar settings managed by this repository."""
+    return {
+        "name": LUMA_CALENDAR_NAME,
+        "description": LUMA_CALENDAR_DESCRIPTION,
+        "avatar_url": LUMA_CALENDAR_AVATAR_URL,
+        "tint_color": LUMA_CALENDAR_TINT_COLOR,
+        "website": LUMA_CALENDAR_WEBSITE,
+        "youtube_handle": LUMA_CALENDAR_YOUTUBE_HANDLE,
+        "location": None,
+        "event_defaults": LUMA_CALENDAR_EVENT_DEFAULTS,
+    }
+
+
+def sync_calendar_settings(*, apply: bool = False) -> None:
+    """Review and optionally reconcile supported calendar-level settings."""
+    identity = luma_req("GET", LUMA_API_KEY_SELF_PATH)
+    calendar_response = luma_req("GET", LUMA_CALENDAR_GET_PATH)
+    calendar = calendar_response.get("calendar", calendar_response)
+    calendar_id = calendar.get("id") if isinstance(calendar, dict) else None
+    if not isinstance(calendar_id, str) or not calendar_id.startswith("cal-"):
+        raise ApiError("Luma calendar response did not include a valid calendar ID")
+    if _normalized_luma_url(calendar.get("url")) != _normalized_luma_url(LUMA_CALENDAR_URL):
+        raise ApiError("Luma API key returned a calendar other than the configured Ansible Community calendar")
+    if calendar_id not in luma_calendar_ids(identity):
+        raise ApiError("Luma API key is not scoped to the configured calendar")
+
+    desired = _desired_calendar_settings()
+    changes = {key: value for key, value in desired.items() if calendar.get(key) != value}
+    print(f"\nLuma calendar settings for {LUMA_CALENDAR_URL}")
+    if not changes:
+        print("Calendar settings already match the repository configuration.")
+        print("Calendar cover and social preview remain manual Luma UI settings.")
+        return
+    for key, value in changes.items():
+        print(f"  {key}: {calendar.get(key)!r} → {value!r}")
+    print("Calendar cover and social preview remain manual Luma UI settings.")
+    if not apply:
+        print("\nDry run complete. No calendar settings changed. Use --calendar-settings --apply to reconcile.")
+        return
+    if not sys.stdin.isatty():
+        raise ApiError("Applying calendar settings requires an interactive terminal")
+    if input("\nApply these calendar settings? [y/N] ").strip().lower() != "y":
+        print("\nCancelled. No calendar settings changed.")
+        return
+    luma_req("POST", LUMA_CALENDAR_UPDATE_PATH, payload={"calendar_id": calendar_id, **changes})
+    updated_response = luma_req("GET", LUMA_CALENDAR_GET_PATH)
+    updated = updated_response.get("calendar", updated_response)
+    mismatches = [key for key, value in changes.items() if updated.get(key) != value]
+    if mismatches:
+        raise ApiError("Luma calendar update did not match the requested fields: " + ", ".join(mismatches))
+    print("Calendar settings updated and verified.")
+
+
 def _create_payload(event: ForumEvent) -> dict[str, Any]:
     if event.start_at is None or event.timezone is None:
         raise ApiError(f"Forum topic {event.topic_id} has no usable start date/time and timezone")
@@ -1192,19 +1449,25 @@ def _create_payload(event: ForumEvent) -> dict[str, Any]:
         "start_at": event.start_at.astimezone(UTC).isoformat().replace("+00:00", "Z"),
         "timezone": event.timezone,
         "description_md": _visible_description(event.raw, event.url, event.pretix_url),
-        "visibility": "public"
-        if (event.luma_is_public if event.luma_is_public is not None else event.forum_is_public)
-        else "private",
+        "visibility": "private",
         "registration_open": False,
+        "theme": LUMA_EVENT_THEME,
+        "tint_color": LUMA_EVENT_TINT_COLOR,
+        "cover_url": LUMA_DEFAULT_EVENT_COVER_URL,
+        "show_guest_list": False,
+        "feedback_email": {"enabled": False},
     }
     if event.end_at:
         payload["end_at"] = event.end_at.astimezone(UTC).isoformat().replace("+00:00", "Z")
     if event.location_json:
-        payload["geo_address_json"] = event.location_json
+        if event.location_json.get("type") == "manual" and isinstance(event.location_json.get("address"), str):
+            payload["geo_address_json"] = {"type": "lookup", "query": event.location_json["address"]}
+        else:
+            payload["geo_address_json"] = event.location_json
     elif event.location and event.location.startswith(("https://", "http://")):
         payload["meeting_url"] = event.location
-    elif event.location:
-        payload["geo_address_json"] = {"type": "manual", "address": event.location}
+    elif event.location and "in-person" in (_forum_event_format_tags(event) or set()):
+        payload["geo_address_json"] = {"type": "lookup", "query": event.location}
     return payload
 
 
@@ -1240,6 +1503,10 @@ def _apply_one(event: ForumEvent) -> str:
         event.luma_url = luma_url
     elif event.action == "update" and event.luma_event_id:
         payload = _create_payload(event)
+        payload.pop("visibility", None)
+        if event.existing_luma and _luma_location_matches(event, event.existing_luma):
+            payload.pop("geo_address_json", None)
+            payload.pop("meeting_url", None)
         payload["event_id"] = event.luma_event_id
         luma_req("POST", LUMA_EVENT_UPDATE_PATH, payload=payload)
         event.luma_url = event.luma_url or _event_url(event.existing_luma or {}, event.luma_event_id)
@@ -1250,6 +1517,24 @@ def _apply_one(event: ForumEvent) -> str:
 
     if not event.luma_url:
         raise ApiError(f"Luma event for Forum topic {event.topic_id} has no recoverable public URL")
+    if "in-person" in (_forum_event_format_tags(event) or set()):
+        if not event.luma_event_id:
+            raise ApiError(f"Luma event for Forum topic {event.topic_id} has no event ID to verify its map pin")
+        updated_details = _luma_event_details(event.luma_event_id)
+        if not _luma_has_map_pin(updated_details):
+            raise ApiError(
+                f"Luma event for Forum topic {event.topic_id} has no verified map pin; "
+                "check its location in Luma before considering the event ready"
+            )
+    appearance = _luma_page_appearance(event.luma_url)
+    if appearance is not None:
+        if appearance["theme"].casefold() not in LUMA_STANDARD_PAGE_THEME_VALUES:
+            raise ApiError(f"Luma event {event.luma_event_id} still does not use the standard event theme")
+        if appearance["tint_color"].casefold() != LUMA_EVENT_TINT_COLOR.casefold():
+            raise ApiError(f"Luma event {event.luma_event_id} still does not use tint {LUMA_EVENT_TINT_COLOR}")
+    else:
+        logger.warning("Luma page theme/tint verification unavailable forum_topic_id=%d", event.topic_id)
+    _sync_luma_format_tags(event)
     new_raw = _replace_footer(event.raw, event.luma_url)
     if event.source_managed:
         from tools.events.create_event import update_event_metadata
@@ -1319,8 +1604,19 @@ def main() -> None:
     parser.add_argument(
         "--preflight-only", action="store_true", help="Check required credentials and API permissions, then exit"
     )
+    parser.add_argument(
+        "--calendar-settings",
+        action="store_true",
+        help="Review or reconcile supported calendar-level branding and new-event defaults",
+    )
     parser.add_argument("--verbose", action="store_true", help="Print the Forum raw text inspected for each topic")
     args = parser.parse_args()
+
+    if args.calendar_settings:
+        if args.select or args.preflight_only or args.verbose:
+            parser.error("--calendar-settings cannot be combined with --select, --preflight-only, or --verbose")
+        sync_calendar_settings(apply=args.apply)
+        return
 
     selected = _parse_topic_ids(args.select)
     preflight_topics = run_preflight(selected_topic_ids=selected)

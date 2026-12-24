@@ -9,7 +9,25 @@ from typing import Any
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from tools.common.reporting import ReportLink, ReportRow, ReportSection, parse_utc_timestamp
+from tools.common.ansible_events_lib import (
+    LUMA_CALENDAR_AVATAR_URL,
+    LUMA_CALENDAR_DESCRIPTION,
+    LUMA_CALENDAR_EVENT_DEFAULTS,
+    LUMA_CALENDAR_NAME,
+    LUMA_CALENDAR_TINT_COLOR,
+    LUMA_CALENDAR_WEBSITE,
+    LUMA_CALENDAR_YOUTUBE_HANDLE,
+    LUMA_EVENT_TINT_COLOR,
+    LUMA_STANDARD_PAGE_THEME_VALUES,
+)
+from tools.common.reporting import (
+    REPORT_ICON_NEGATIVE,
+    REPORT_ICON_POSITIVE,
+    ReportLink,
+    ReportRow,
+    ReportSection,
+    parse_utc_timestamp,
+)
 from tools.reports import inspect_luma_api
 
 
@@ -227,10 +245,21 @@ def progress_overview_html(report: dict[str, Any]) -> str:
     )
 
 
+_LUMA_EVENT_REPORT_FIELDS = (
+    "Event",
+    "Starts",
+    "Timezone",
+    "Platform",
+    "Access",
+    "Event ID",
+    "Setup checks",
+)
+
+
 def _luma_event_report_rows(report: dict[str, Any]) -> list[ReportRow]:
     if report.get("status") != "available":
         message = f"Unavailable: {report.get('reason', 'Luma calendar data is unavailable.')}"
-        return [{field: message for field in ("Event", "Starts", "Timezone", "Platform", "Access", "Event ID")}]
+        return [{field: message for field in _LUMA_EVENT_REPORT_FIELDS}]
     events = report.get("calendar_events")
     events = events if isinstance(events, dict) else {}
     references = events.get("event_references")
@@ -255,12 +284,128 @@ def _luma_event_report_rows(report: dict[str, Any]) -> list[ReportRow]:
                 "Platform": str(event.get("platform") or "(unclassified)"),
                 "Access": str(event.get("access") or "(unclassified)"),
                 "Event ID": str(event.get("event_id") or "(not returned)"),
+                "Setup checks": [
+                    f"Location: {_luma_location_status(event)}",
+                    f"Cover: {_luma_presence_status(event.get('has_cover'))}",
+                    f"Visibility: {event.get('visibility') or '❓ Not returned'}",
+                    f"Registration: {_luma_boolean_status(event.get('registration_open'), 'Open', 'Closed')}",
+                    f"Guest list: {_luma_boolean_status(event.get('show_guest_list'), 'Visible', 'Hidden')}",
+                    f"Feedback email: {_luma_boolean_status(event.get('feedback_enabled'), 'Enabled', 'Disabled')}",
+                    f"Theme/tint: {_luma_page_appearance_status(event)}",
+                ],
             }
         )
     if not rows:
-        fields = ("Event", "Starts", "Timezone", "Platform", "Access", "Event ID")
-        rows.append({field: "No calendar events returned." for field in fields})
+        rows.append({field: "No calendar events returned." for field in _LUMA_EVENT_REPORT_FIELDS})
     return rows
+
+
+def _luma_boolean_status(value: Any, enabled: str, disabled: str) -> str:
+    if not isinstance(value, bool):
+        return "❓ Not returned"
+    return f"{REPORT_ICON_NEGATIVE if value else REPORT_ICON_POSITIVE} {enabled if value else disabled}"
+
+
+def _luma_presence_status(value: Any) -> str:
+    if not isinstance(value, bool):
+        return "❓ Not returned"
+    return f"{REPORT_ICON_POSITIVE} Set" if value else f"{REPORT_ICON_NEGATIVE} Missing"
+
+
+def _luma_location_status(event: dict[str, Any]) -> str:
+    location_type = event.get("location_type")
+    if location_type in {"discord", "meet", "twitch", "twitter", "youtube", "zoom"}:
+        return f"{REPORT_ICON_POSITIVE} Online"
+    if location_type == "offline":
+        if event.get("has_map_pin") is False:
+            return f"{REPORT_ICON_NEGATIVE} No map pin"
+        if event.get("has_map_pin") is not True:
+            return "❓ Map pin status not returned"
+        if event.get("location_visibility") == "guests-only":
+            return f"{REPORT_ICON_NEGATIVE} Venue hidden"
+        if event.get("location_visibility") != "public":
+            return "❓ Venue visibility not returned"
+        return f"{REPORT_ICON_POSITIVE} Mapped, public"
+    if location_type == "missing":
+        return f"{REPORT_ICON_NEGATIVE} Missing"
+    return "❓ Check location"
+
+
+def _luma_page_appearance_status(event: dict[str, Any]) -> str:
+    theme = event.get("page_theme")
+    tint = event.get("page_tint_color")
+    if not isinstance(theme, str) or not isinstance(tint, str):
+        return "❓ Page values unavailable; review manually"
+    theme_ok = theme.casefold() in LUMA_STANDARD_PAGE_THEME_VALUES
+    tint_ok = tint.casefold() == LUMA_EVENT_TINT_COLOR.casefold()
+    theme_status = f"{REPORT_ICON_POSITIVE} standard" if theme_ok else f"{REPORT_ICON_NEGATIVE} {theme}"
+    tint_status = f"{REPORT_ICON_POSITIVE} {tint}" if tint_ok else f"{REPORT_ICON_NEGATIVE} {tint}"
+    return f"Theme {theme_status}; tint {tint_status}"
+
+
+def _luma_calendar_setup_rows(report: dict[str, Any]) -> list[ReportRow]:
+    settings = report.get("calendar_settings")
+    if not isinstance(settings, dict) or settings.get("status") == "unavailable":
+        return [{"Setting": "Calendar settings", "Status": "❓ Not available from API"}]
+    defaults = settings.get("event_defaults")
+    defaults = defaults if isinstance(defaults, dict) else {}
+    feedback = defaults.get("feedback_email")
+    feedback_enabled = feedback.get("enabled") if isinstance(feedback, dict) else None
+    tint = settings.get("tint_color")
+    tint_status = _luma_expected_value_status(tint, LUMA_CALENDAR_TINT_COLOR)
+    return [
+        {"Setting": "Name", "Status": _luma_expected_value_status(settings.get("name"), LUMA_CALENDAR_NAME)},
+        {
+            "Setting": "Description",
+            "Status": _luma_expected_value_status(settings.get("description"), LUMA_CALENDAR_DESCRIPTION),
+        },
+        {
+            "Setting": "Avatar",
+            "Status": _luma_expected_value_status(settings.get("avatar_url"), LUMA_CALENDAR_AVATAR_URL),
+        },
+        {"Setting": "Tint", "Status": tint_status},
+        {"Setting": "Cover image", "Status": _luma_presence_status(settings.get("has_cover"))},
+        {"Setting": "Social preview", "Status": _luma_presence_status(settings.get("has_social_preview"))},
+        {"Setting": "Website", "Status": _luma_expected_value_status(settings.get("website"), LUMA_CALENDAR_WEBSITE)},
+        {
+            "Setting": "YouTube",
+            "Status": _luma_expected_value_status(settings.get("youtube_handle"), LUMA_CALENDAR_YOUTUBE_HANDLE),
+        },
+        {
+            "Setting": "Calendar location",
+            "Status": _luma_calendar_location_status(settings.get("has_location")),
+        },
+        {
+            "Setting": "Default visibility",
+            "Status": _luma_expected_value_status(
+                defaults.get("visibility"), LUMA_CALENDAR_EVENT_DEFAULTS["visibility"]
+            ),
+        },
+        {
+            "Setting": "Default guest list",
+            "Status": _luma_boolean_status(defaults.get("show_guest_list"), "Visible", "Hidden"),
+        },
+        {
+            "Setting": "Default feedback email",
+            "Status": _luma_boolean_status(feedback_enabled, "Enabled", "Disabled"),
+        },
+        {"Setting": "Display mode", "Status": "❓ Review manually: Auto should honor each attendee's preference"},
+    ]
+
+
+def _luma_expected_value_status(actual: Any, expected: Any) -> str:
+    if actual is None:
+        return "❓ Not returned"
+    icon = REPORT_ICON_POSITIVE if actual == expected else REPORT_ICON_NEGATIVE
+    return f"{icon} {actual} (expected {expected})" if actual != expected else f"{icon} {actual}"
+
+
+def _luma_calendar_location_status(has_location: Any) -> str:
+    if has_location is False:
+        return f"{REPORT_ICON_POSITIVE} Global calendar"
+    if has_location is True:
+        return f"{REPORT_ICON_NEGATIVE} Location set (expected global)"
+    return "❓ Not returned"
 
 
 def _format_luma_event_start(value: Any, timezone_name: Any) -> str:
@@ -357,11 +502,24 @@ def report_sections(report: dict[str, Any]) -> list[ReportSection]:
         ReportSection(
             "Luma calendar events",
             "luma-calendar-events",
-            ["Event", "Starts", "Timezone", "Platform", "Access", "Event ID"],
+            list(_LUMA_EVENT_REPORT_FIELDS),
             _luma_event_report_rows(report),
             description=(
                 "Events listed on the Ansible Community calendar. Access=manage indicates events managed by this "
-                "calendar; access=view indicates events listed here but managed elsewhere."
+                "calendar; access=view indicates events listed here but managed elsewhere. Location status checks "
+                "that in-person events have a public, geocoded venue. Theme and tint are read from the public Luma "
+                "event page; unavailable page data is marked for manual review."
+            ),
+        ),
+        ReportSection(
+            "Luma calendar setup",
+            "luma-calendar-setup",
+            ["Setting", "Status"],
+            _luma_calendar_setup_rows(report),
+            description=(
+                "API-visible calendar defaults and image presence. Event pages are also fetched to check their "
+                "theme and tint. Display mode is not exposed by the API and needs a manual check; keep it on Auto "
+                "to honor attendee preferences."
             ),
         ),
         ReportSection(

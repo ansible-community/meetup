@@ -20,6 +20,8 @@ from tools.common.ansible_events_lib import (
     ApiError,
     LumaApiClient,
     iter_luma_pages,
+    luma_coordinate_is_valid,
+    luma_event_page_appearance,
     luma_calendar_ids,
     nested_dicts,
 )
@@ -32,6 +34,7 @@ SAFE_GET_PATHS = frozenset(
     {
         "/v1/api-keys/get-self",
         "/v1/entities/lookup",
+        "/v1/calendars/get",
         "/v1/calendars/events/list",
         "/v1/calendars/contacts/list",
         "/v1/events/guests/list",
@@ -205,6 +208,19 @@ def _public_summary(items: list[dict[str, Any]], fields: set[str], resource: str
                 "platform": item.get("platform"),
                 "access": item.get("access") if isinstance(item.get("access"), str) else "(missing)",
                 "url": item.get("url"),
+                # Keep the report useful without exposing venue addresses or coordinates.
+                "location_type": item.get("location_type"),
+                "location_visibility": item.get("location_visibility"),
+                "has_map_pin": luma_coordinate_is_valid(item.get("coordinate")) if "coordinate" in item else None,
+                "has_cover": bool(item.get("cover_url")) if "cover_url" in item else None,
+                "visibility": item.get("visibility"),
+                "registration_open": item.get("registration_open") if "registration_open" in item else None,
+                "show_guest_list": item.get("show_guest_list") if "show_guest_list" in item else None,
+                "feedback_enabled": (
+                    item.get("feedback_email", {}).get("enabled")
+                    if isinstance(item.get("feedback_email"), dict)
+                    else None
+                ),
             }
             for item in items
         ]
@@ -404,6 +420,36 @@ def discover(
     events, event_fields = _paginate(client, "/v1/calendars/events/list", params=event_params, resource="events")
     report["calendar_events"] = _public_summary(events, event_fields, "events")
     report["calendar_events"]["sample_event_field_names"] = sorted({key for event in events[:3] for key in event})
+    references = report["calendar_events"].get("event_references", [])
+    for reference in references:
+        if not isinstance(reference, dict) or reference.get("platform") != "luma":
+            continue
+        url = reference.get("url")
+        appearance = luma_event_page_appearance(url) if isinstance(url, str) else None
+        reference["page_theme"] = appearance.get("theme") if appearance else None
+        reference["page_tint_color"] = appearance.get("tint_color") if appearance else None
+
+    try:
+        calendar_response = client.get("/v1/calendars/get")
+        nested_calendar = calendar_response.get("calendar")
+        calendar = nested_calendar if isinstance(nested_calendar, dict) else calendar_response
+        report["calendar_settings"] = {
+            "name": calendar.get("name"),
+            "description": calendar.get("description"),
+            "tint_color": calendar.get("tint_color"),
+            "avatar_url": calendar.get("avatar_url"),
+            "has_avatar": bool(calendar.get("avatar_url")) if "avatar_url" in calendar else None,
+            "has_cover": bool(calendar.get("cover_image_url")) if "cover_image_url" in calendar else None,
+            "has_social_preview": bool(calendar.get("social_image_url")) if "social_image_url" in calendar else None,
+            "website": calendar.get("website"),
+            "youtube_handle": calendar.get("youtube_handle"),
+            "has_location": bool(calendar.get("location")) if "location" in calendar else None,
+            "event_defaults": (
+                calendar.get("event_defaults") if isinstance(calendar.get("event_defaults"), dict) else {}
+            ),
+        }
+    except DiscoveryError as exc:
+        report["calendar_settings"] = {"status": "unavailable", "reason": str(exc)}
 
     if include_contacts or contact_search_terms or include_report_aggregates:
         contacts, contact_fields = _paginate(client, "/v1/calendars/contacts/list", resource="contacts")

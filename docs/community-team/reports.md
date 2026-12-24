@@ -2,6 +2,8 @@
 
 The combined HTML report is a private, point-in-time community audit. Run it from the `meetup-report-hosts` directory with authorized `DISCOURSE_API_KEY` and `PRETIX_API_TOKEN` credentials configured. Set `LUMA_API_KEY` to include Luma data.
 
+The Luma sections also audit API-visible calendar settings and managed event setup. The report checks event map pins and public venue visibility without printing venue addresses or coordinates; it checks event cover presence, registration, guest-list and feedback settings, plus calendar defaults and branding values. It also fetches native Luma event pages to check embedded theme and tint values. A question mark means the API or page could not verify a setting, so an organizer must review it in Luma. Display mode remains a manual check; keep it on **Auto** so attendee preferences are honored. Cover and social-preview image presence is checked by API, while the actual artwork still needs a visual review.
+
 ## Data Explorer query specifications
 
 This section specifies the result columns and relationships expected by reporting and provisioning. The live query in Forum Data Explorer is the source of truth for query logic; this document records only the result contract and how the tooling uses it. Keep nullable values as `NULL` rather than converting them to empty strings, `false`, or zero, unless a query explicitly defines a count that is zero when no related rows exist. The reports distinguish missing values from negative values.
