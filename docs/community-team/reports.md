@@ -278,6 +278,73 @@ uv run python -m tools.reports.generate_all --output tools/output/community-audi
 
 Generated reports under `tools/output/` are ignored by Git and created with owner-only permissions. The HTML page has a table of contents, paperclip anchor links beside headings, sorted bullet lists for group names, and the UTC generation timestamp below the title and at the bottom.
 
+## Proposed engagement and retention reports
+
+The current audit is an operational snapshot. It shows active Pretix RSVP orders, checked-in order positions, linked Forum account cohorts, and some current Forum profile and group data. It does not show return to later events or event-related Forum discussion over time. The first February 2027 event’s check-in data will be available after this extraction is deployed and validated against a fake event. Treat check-in counts as position counts and distinct linked-account counts, not as RSVP totals or proof of unique human attendance. Do not calculate a show rate from current active-order snapshots: order status can change after event time, so it is not a reliable RSVP denominator. Current `last_seen_at` is not historical event engagement; the per-event attendee detail labels it “Date most recent/active” as a current profile snapshot, not event-specific activity.
+
+### Audience groups: new and existing Forum members
+
+Show the same two audience groups in each event and retention view, with an `Unknown` bucket whenever identity or dates cannot be matched safely:
+
+- **New Forum Member:** the linked Forum account was created within 24 hours before or after the person’s first valid active RSVP across the linked Pretix event dataset. The 24-hour allowance handles small timestamp-ordering differences. This label means a recently created Forum account; it does not mean a first-time Meetup attendee or a person new to Ansible.
+- **Existing Forum Member:** the linked Forum account was created more than 24 hours before that first valid active RSVP.
+- **Unknown:** a linked Forum account has no usable creation or first RSVP timestamp, or its account date is more than 24 hours after the RSVP. Orders without a Forum account mapping are counted separately; do not infer a match from email address.
+
+Use stable Forum `user_id` values for joins and deduplicate a person once per event. If the person has multiple orders for one event, use the earliest valid active (`p` or `n`) order timestamp. Keep the cohort fixed at the earliest valid active RSVP across the linked Pretix event dataset; use the same cohort in every event row for that person, even when they return after their Forum account is more than 24 hours old. A separate optional, self-reported “Is this your first Ansible Meetup?” response is needed to measure Meetup first-timers.
+
+### Report A — Event engagement
+
+Provide one row per event, plus roll-ups by city, month, event format, and audience group. Include:
+
+| Measure | Definition and interpretation |
+|---|---|
+| Active RSVP orders | Count active Pretix orders, with linked and unlinked orders shown separately. Also show the distinct linked Forum account count. |
+| New / Existing / Unknown Forum Member accounts | Classification above, based on Forum account creation and the account’s first valid active RSVP across the linked Pretix event dataset. Show counts and share of linked accounts; display the denominator. |
+| Cancellations and refunds | Counts by status, separate from active RSVP totals. Preserve unknown/unrecognized statuses as data-quality warnings. |
+| Check-ins | Count checked-in Pretix order positions once each, even when a position has multiple check-in records. Separately count unique linked Forum accounts and checked-in positions without a Forum account mapping. The first February 2027 event’s data will be available after this extraction is deployed and validated against a fake event. |
+| Show rate | Not calculated. Current active-order snapshots may not reflect RSVP status at event time, so they are not a valid denominator for check-in counts. |
+| Forum topic activity | Topic views and replies as point-in-time aggregates; unique repliers and replies can be attributed to Forum users when author IDs and timestamps are available. Passive views are not proof of attendance. |
+| Follow-up response | Survey response count/rate and aggregate answers, only if a survey is implemented and its denominator is known. |
+
+**Current event summary:** shows active RSVP order count; checked-in order-position count; unique linked Forum accounts with at least one checked-in position; unlinked checked-in position count; linked and unlinked active RSVP order counts; unique linked Forum accounts; and New / Existing / Unknown cohorts. A checked-in position is counted once even if it has multiple check-in records. Linked checked-in accounts are deduplicated by Forum user ID, while unlinked check-ins remain position counts. RSVP orders and check-in positions are separate units; no show rate is calculated. New / Existing / Unknown cohorts partition unique linked Forum accounts, not order totals. “Unknown” in the cohort means a linked account whose timestamp is absent or unusable; unlinked orders are counted separately.
+
+**Suggested visuals:** a side-by-side event journey view of topic activity, active RSVP orders, verified check-ins, and survey replies (when collected); an event comparison table; and a monthly stacked bar of New / Existing / Unknown linked Forum accounts alongside check-ins. These measures have different denominators and are not a conversion funnel. Keep RSVP and check-in bars visually distinct. Compare formats in small multiples rather than ranking cities. Add a data note when event capacity, check-in support, or source attribution is missing.
+
+### Report B — Forum activity around events
+
+Measure community interaction on the canonical event topic, not broad individual Forum behavior. For each event topic, show a snapshot date and these aggregates:
+
+- views, replies, likes, and number of distinct repliers where the Forum API returns complete values;
+- replies and distinct repliers in the 7 days before the event and the 30 days after it, using post timestamps and author IDs;
+- the share of event registrants who posted a reply before or after the event, split into New / Existing / Unknown Forum member cohorts where the account and topic data can be joined;
+- counts of unanswered attendee questions and organizer replies, if a clear and maintainable definition is available.
+
+Do not claim that a view belongs to a registered attendee unless the Forum exposes a reliable, permitted user-level read record. Do not treat `last_seen_at` as evidence someone read the event topic. Keep the public-facing or broadly shared view aggregate; individual author rows belong only in the existing restricted operational audit where needed for organizer follow-up.
+
+### Report C — Event return and retention cohorts
+
+Use unique linked Forum user IDs and clearly separate registration retention from attendance retention:
+
+1. **RSVP return:** share of an event’s valid registrants with a valid RSVP to another Meetup within 30, 90, or 180 days.
+2. **Attendee return:** share of verified check-ins with a later verified check-in within 30, 90, or 180 days. Do not publish this until check-in data is reliable across the included events.
+3. **Forum continuation:** share of attendees who reply on an event topic within 30 days after the event. This measures visible topic participation only, not all Forum engagement.
+
+Group the cohort by month of first RSVP (or first verified check-in for the attendee-return view) and the person’s fixed New / Existing / Unknown Forum member status, determined from their first valid active RSVP across the linked Pretix event dataset. Show only cohorts old enough to complete the selected window; mark newer cohorts `Window still open`. A 90-day heatmap can show first-event month by follow-up month. Include eligible people, returning people, and rate in every cell. Exclude multiple orders and duplicate check-ins for the same person/event.
+
+### Data sources, additions, and limits
+
+- **Already read:** paginated Pretix event, customer, and order records; linked Forum IDs from Pretix customer external identifiers; Forum account `created_at` and `last_seen_at`; each event’s Forum topic JSON; topic category and Luma link. The current event summary uses active order statuses and labels their count as RSVP.
+- **Implemented in the current event summary:** checked-in position counts, unique linked Forum accounts with checked-in positions, unlinked checked-in positions, and New / Existing / Unknown linked Forum account RSVP cohorts per event. The account profile cache and customer-to-Forum mapping already exist in `pretix_event_report_data`. Each linked user’s cohort uses their earliest valid active (`p` or `n`) order timestamp across linked Pretix events and stays fixed in later event rows; unlinked Pretix orders remain in the overall order count but are not in the linked-account cohort totals. The totals do not claim a show rate or first-time Meetup status.
+- **Available for a first release:** aggregate Forum topic views/reply counts as an explicitly timestamped snapshot, if the topic payload provides complete fields and the report labels them as cumulative snapshot values.
+- **Requires verification or new extraction:** full event-topic posts/replies where topic JSON is paginated; stable historical snapshots if old Pretix orders or Forum topics can be edited or removed; optional attendee first-time response; source-coded click counts; a post-event survey and response storage. The new check-in extractor uses the paginated Pretix order-position endpoint filtered with `has_checkin=true` and `ignore_status=true`; validate it against a fake February 2027 event before interpreting the first real event’s values.
+- **Not a valid shortcut:** current Forum `last_seen_at`, current meetup-group membership, Luma contact count, or Pretix active-order count cannot stand in for historical attendance or retention.
+
+Check-in positions are fetched from each event’s paginated Pretix `orderpositions` endpoint with `has_checkin=true` and `ignore_status=true`, so an order that was later canceled or changed status can still contribute its check-in record. Every returned position must include a valid ID, order code, and one or more check-in records with valid IDs and timestamps. A malformed response fails report generation rather than becoming a misleading zero. Confirm the extraction against a fake February 2027 event and compare returned position totals with Pretix’s event dashboard. Never infer show rate from the current active-order count because it may differ from the event-time RSVP denominator.
+
+### Privacy and interpretation
+
+Keep detailed reports restricted to the Ansible Community Team at Red Hat and store them in the approved secure location. This report is for internal operations and analysis, not public sharing. Use stable Forum user IDs to join and deduplicate records; visible attendee detail uses Forum usernames and omits email addresses. Include report generation time, data coverage, cohort definitions, and missing-data notes. Treat changes in channel, event topic, check-in practice, and cohort makeup as possible confounders; do not call a higher count “success” without checking useful attendee feedback and organizer sustainability.
+
 ## Luma report sections
 
 The first report section is **Dashboard**, with Meetup and Luma metric cards and their progress graphs. The table of contents follows the dashboard. Luma table headings identify Luma explicitly: contact record growth, calendar events, and managed-event guest aggregates. Contact growth uses the same chart palette, cumulative-line styling, and legend placement as the daily migration invite redeemers graph. Event starts are displayed in their event timezones. Guest names, email addresses, registration answers, contact values, and click IDs are excluded; only guest counts and standard UTM aggregate counts are shown. Contact records can include imports and event registrants, so the cumulative current-list cohort is not a follower total or net growth series.

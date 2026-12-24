@@ -950,16 +950,51 @@ def test_pretix_event_report_joins_orders_to_forum_sso_without_customer_pii(monk
                     "date_from": "2026-12-21T01:00:00Z",
                     "timezone": "America/New_York",
                     "meta_data": {"forum_topic_url": "https://forum.ansible.com/t/london-meetup/123"},
-                }
+                },
+                {
+                    "slug": "london-january",
+                    "name": "Ansible London Meetup",
+                    "date_from": "2027-01-21T18:00:00Z",
+                    "timezone": "UTC",
+                    "meta_data": {"forum_topic_url": "https://forum.ansible.com/t/london-meetup-january/124"},
+                },
             ]
         if endpoint == "customers":
-            return [{"identifier": "customer-1", "external_identifier": "forum:42"}]
+            return [
+                {"identifier": "customer-1", "external_identifier": "forum:42"},
+                {"identifier": "customer-2", "external_identifier": "forum:43"},
+                {"identifier": "customer-3", "external_identifier": "forum:44"},
+                {"identifier": "customer-4"},
+            ]
         if endpoint == "events/london-december/orders":
             return [
-                {"code": "ORDER1", "status": "p", "customer": "customer-1"},
-                {"code": "ORDER2", "status": "n", "customer": "customer-1"},
-                {"code": "ORDER3", "status": "c", "customer": "customer-1"},
+                {"code": "ORDER1", "status": "p", "customer": "customer-1", "datetime": "2026-12-01T10:00:00Z"},
+                {"code": "ORDER2", "status": "n", "customer": "customer-1", "datetime": "2026-12-02T10:00:00Z"},
+                {"code": "ORDER3", "status": "p", "customer": "customer-2", "datetime": "2026-12-01T10:00:00Z"},
+                {"code": "ORDER4", "status": "n", "customer": "customer-3", "datetime": "2026-12-01T10:00:00Z"},
+                {"code": "ORDER5", "status": "p", "customer": "customer-4", "datetime": "2026-12-01T10:00:00Z"},
+                {"code": "ORDER6", "status": "c", "customer": "customer-1", "datetime": "2026-12-03T10:00:00Z"},
             ]
+        if endpoint == "events/london-january/orders":
+            return [
+                {"code": "ORDER7", "status": "p", "customer": "customer-1", "datetime": "2027-01-10T10:00:00Z"},
+            ]
+        if endpoint == "events/london-december/orderpositions/?has_checkin=true&ignore_status=true":
+            return [
+                {
+                    "id": 201,
+                    "order": "ORDER1",
+                    "checkins": [
+                        {"id": 1001, "datetime": "2026-12-20T18:01:00Z"},
+                        {"id": 1002, "datetime": "2026-12-20T18:02:00Z"},
+                    ],
+                },
+                {"id": 202, "order": "ORDER2", "checkins": [{"id": 1003, "datetime": "2026-12-20T18:03:00Z"}]},
+                {"id": 203, "order": "ORDER3", "checkins": [{"id": 1004, "datetime": "2026-12-20T18:04:00Z"}]},
+                {"id": 204, "order": "ORDER5", "checkins": [{"id": 1005, "datetime": "2026-12-20T18:05:00Z"}]},
+            ]
+        if endpoint == "events/london-january/orderpositions/?has_checkin=true&ignore_status=true":
+            return []
         raise AssertionError(endpoint)
 
     monkeypatch.setattr(generate_all, "pretix_list_all", pretix_list)
@@ -979,9 +1014,15 @@ def test_pretix_event_report_joins_orders_to_forum_sso_without_customer_pii(monk
     audit = {
         42: {
             "username": "alice",
+            "created_at": dt.datetime(2026, 12, 1, 11, tzinfo=dt.UTC),
+            "last_seen_at": dt.datetime(2026, 12, 1, tzinfo=dt.UTC),
+        },
+        43: {
+            "username": "bob",
             "created_at": dt.datetime(2024, 1, 2, tzinfo=dt.UTC),
             "last_seen_at": dt.datetime(2026, 12, 1, tzinfo=dt.UTC),
-        }
+        },
+        44: {"username": "carol", "created_at": None, "last_seen_at": None},
     }
     summary, sections = generate_all.pretix_event_report_data(
         audit,
@@ -992,19 +1033,71 @@ def test_pretix_event_report_joins_orders_to_forum_sso_without_customer_pii(monk
         {},
     )
     assert summary[0]["Event Date"] == "2026-12-20"
-    assert summary[0]["RSVP count (from Pretix)"] == "2"
+    assert summary[0]["RSVP count (from Pretix)"] == "5"
+    assert summary[0]["Checked-in positions"] == "4"
+    assert summary[0]["Linked Forum accounts checked in (unique)"] == "2"
+    assert summary[0]["Unlinked checked-in positions"] == "1"
+    assert summary[0]["Linked RSVP orders"] == "4"
+    assert summary[0]["Unlinked RSVP orders"] == "1"
+    assert summary[0]["Linked Forum accounts (unique)"] == "3"
+    assert summary[0]["New Forum member RSVPs (linked accounts)"] == "1"
+    assert summary[0]["Existing Forum member RSVPs (linked accounts)"] == "1"
+    assert summary[0]["Forum member RSVP status unknown (linked accounts)"] == "1"
     assert summary[0]["Forum post (sub)category"].href == "https://forum.ansible.com/t/london-meetup/123"
     assert summary[0]["Luma"] == "Private"
     assert summary[0]["Luma"].href == "https://luma.com/london"
+    assert summary[1]["Event Date"] == "2027-01-21"
+    assert summary[1]["RSVP count (from Pretix)"] == "1"
+    assert summary[1]["Checked-in positions"] == "0"
+    assert summary[1]["Linked Forum accounts checked in (unique)"] == "0"
+    assert summary[1]["Unlinked checked-in positions"] == "0"
+    assert summary[1]["New Forum member RSVPs (linked accounts)"] == "1"
+    assert summary[1]["Existing Forum member RSVPs (linked accounts)"] == "0"
+    assert summary[1]["Forum member RSVP status unknown (linked accounts)"] == "0"
     assert sections[0].rows == [
         {
-            "Forum user name (Discourse SSO)": "alice",
-            "Date joined Forum": "2024-01-02",
+            "Username": "alice",
+            "Date joined Forum": "2026-12-01",
             "Date most recent/active": "2026-12-01",
             "Meetup groups": ["meetup-attendee-london", "meetup-organisers-london"],
-        }
+        },
+        {
+            "Username": "bob",
+            "Date joined Forum": "2024-01-02",
+            "Date most recent/active": "2026-12-01",
+            "Meetup groups": [],
+        },
+        {
+            "Username": "carol",
+            "Date joined Forum": "Unknown",
+            "Date most recent/active": "Unknown",
+            "Meetup groups": [],
+        },
     ]
-    assert calls == ["events", "customers", "events/london-december/orders"]
+    assert calls == [
+        "events",
+        "customers",
+        "events/london-december/orders",
+        "events/london-january/orders",
+        "events/london-december/orderpositions/?has_checkin=true&ignore_status=true",
+        "events/london-january/orderpositions/?has_checkin=true&ignore_status=true",
+    ]
+
+
+def test_checkin_summary_rejects_malformed_position_or_checkin_data() -> None:
+    with pytest.raises(ApiError, match="without a valid order code"):
+        generate_all._summarize_checked_in_positions(
+            "london-february",
+            [{"id": 301, "checkins": [{"id": 2001, "datetime": "2027-02-01T18:00:00Z"}]}],
+            {},
+        )
+
+    with pytest.raises(ApiError, match="malformed check-in"):
+        generate_all._summarize_checked_in_positions(
+            "london-february",
+            [{"id": 302, "order": "ORDER8", "checkins": [{"id": 2002, "datetime": "not-a-date"}]}],
+            {},
+        )
 
 
 def test_generate_all_collects_before_writing_and_uses_shared_timestamp(
@@ -1166,8 +1259,8 @@ def test_generate_all_collects_before_writing_and_uses_shared_timestamp(
     assert 'href="#organiser-security-status-review"' in content
     assert "Organiser security and status review" in content
     assert 'href="#migrated-attendees"' in content
-    assert 'href="#pretix-events"' in content
-    assert "Pretix events" in content
+    assert 'href="#event-summary"' in content
+    assert "Event Summary" in content
     assert 'href="#world-map-tracking-group"' in content
     assert 'href="#attendee-groups"' in content
     assert "Attendee groups and badges" in content

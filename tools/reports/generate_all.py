@@ -103,9 +103,18 @@ PRETIX_EVENT_FIELDNAMES = [
     "Forum post (sub)category",
     "Luma",
     "RSVP count (from Pretix)",
+    "Checked-in positions",
+    "Linked Forum accounts checked in (unique)",
+    "Unlinked checked-in positions",
+    "Linked RSVP orders",
+    "Unlinked RSVP orders",
+    "Linked Forum accounts (unique)",
+    "New Forum member RSVPs (linked accounts)",
+    "Existing Forum member RSVPs (linked accounts)",
+    "Forum member RSVP status unknown (linked accounts)",
 ]
 PRETIX_ATTENDEE_FIELDNAMES = [
-    "Forum user name (Discourse SSO)",
+    "Username",
     "Date joined Forum",
     "Date most recent/active",
     "Meetup groups",
@@ -131,6 +140,51 @@ GRAPH_SERIES = tuple(
     for source_key, source_label, source_css in GRAPH_SOURCES
     for age_key, age_label, age_css in GRAPH_ACCOUNT_AGES
 )
+
+
+def _summarize_checked_in_positions(
+    event_slug: str,
+    positions: list[dict[str, Any]],
+    forum_id_by_order_code: dict[str, int],
+) -> tuple[int, int, int]:
+    """Return checked-in position, unique linked account, and unlinked position counts."""
+    position_ids: set[int] = set()
+    checkin_ids: set[int] = set()
+    linked_forum_ids: set[int] = set()
+    unlinked_positions = 0
+    for position in positions:
+        if not isinstance(position, dict):
+            raise ApiError(f"Pretix event {event_slug!r} returned a malformed order position")
+        position_id = position.get("id")
+        order_code = position.get("order")
+        checkins = position.get("checkins")
+        if type(position_id) is not int or position_id <= 0:
+            raise ApiError(f"Pretix event {event_slug!r} has an order position with an invalid ID")
+        if position_id in position_ids:
+            raise ApiError(f"Pretix event {event_slug!r} returned duplicate order position ID {position_id}")
+        position_ids.add(position_id)
+        if not isinstance(order_code, str) or not order_code.strip():
+            raise ApiError(f"Pretix event {event_slug!r} has order position {position_id} without a valid order code")
+        if not isinstance(checkins, list) or not checkins:
+            raise ApiError(f"Pretix event {event_slug!r} order position {position_id} has invalid check-in data")
+        for checkin in checkins:
+            if not isinstance(checkin, dict):
+                raise ApiError(f"Pretix event {event_slug!r} order position {position_id} has a malformed check-in")
+            checkin_id = checkin.get("id")
+            checkin_at = parse_utc_timestamp(checkin.get("datetime"))
+            if type(checkin_id) is not int or checkin_id <= 0 or checkin_at is None:
+                raise ApiError(f"Pretix event {event_slug!r} order position {position_id} has a malformed check-in")
+            if checkin_id in checkin_ids:
+                raise ApiError(f"Pretix event {event_slug!r} returned duplicate check-in ID {checkin_id}")
+            checkin_ids.add(checkin_id)
+
+        forum_id = forum_id_by_order_code.get(order_code)
+        if forum_id is None:
+            unlinked_positions += 1
+        else:
+            linked_forum_ids.add(forum_id)
+
+    return len(position_ids), len(linked_forum_ids), unlinked_positions
 
 
 def _graph_legend_item(key: str, label: str, css: str, *, interactive: bool = True) -> str:
@@ -741,6 +795,42 @@ def pretix_event_report_data(
         if isinstance(luma_references, list)
         else {}
     )
+
+    active_orders_by_event: dict[str, list[dict[str, Any]]] = {}
+    forum_id_by_order_code_by_event: dict[str, dict[str, int]] = {}
+    first_rsvp_at_by_user_id: dict[int, dt.datetime] = {}
+    for event in events:
+        slug = event.get("slug")
+        metadata = event.get("meta_data")
+        topic_url = metadata.get("forum_topic_url") if isinstance(metadata, dict) else None
+        if not isinstance(slug, str) or not slug or not isinstance(topic_url, str):
+            continue
+        parsed_topic = urlparse(topic_url)
+        if parsed_topic.netloc.casefold() != "forum.ansible.com" or parsed_topic.scheme != "https":
+            raise ApiError(f"Pretix event {slug!r} has an invalid Forum topic URL")
+        if not re.search(r"/(?:t/[^/]+/)?(\d+)/?$", parsed_topic.path):
+            raise ApiError(f"Pretix event {slug!r} has an invalid Forum topic URL")
+
+        event_orders = pretix_list_all(f"events/{slug}/orders")
+        active_orders = [order for order in event_orders if order.get("status") in {"p", "n"}]
+        active_orders_by_event[slug] = active_orders
+        forum_id_by_order_code: dict[str, int] = {}
+        for order in event_orders:
+            order_code = order.get("code")
+            customer_id = order.get("customer")
+            forum_id = forum_id_by_customer.get(customer_id) if isinstance(customer_id, str) else None
+            if isinstance(order_code, str) and order_code and forum_id is not None:
+                forum_id_by_order_code[order_code] = forum_id
+        forum_id_by_order_code_by_event[slug] = forum_id_by_order_code
+        for order in active_orders:
+            customer_id = order.get("customer")
+            forum_id = forum_id_by_customer.get(customer_id) if isinstance(customer_id, str) else None
+            order_created_at = parse_utc_timestamp(order.get("datetime")) if forum_id is not None else None
+            if forum_id is not None and order_created_at is not None:
+                previous_order_created_at = first_rsvp_at_by_user_id.get(forum_id)
+                if previous_order_created_at is None or order_created_at < previous_order_created_at:
+                    first_rsvp_at_by_user_id[forum_id] = order_created_at
+
     summary_rows: list[ReportRow] = []
     sections: list[ReportSection] = []
     profile_cache: dict[int, dict[str, Any]] = {}
@@ -783,19 +873,27 @@ def pretix_event_report_data(
             from tools.events.sync_luma import _linked_luma_url
 
             luma_url = _linked_luma_url(first_post_raw) if isinstance(first_post_raw, str) else None
+        topic_title = topic.get("title")
         if not luma_url:
-            topic_title = topic.get("title")
             linked_luma = luma_by_name.get(topic_title.casefold()) if isinstance(topic_title, str) else None
             candidate = linked_luma.get("url") if isinstance(linked_luma, dict) else None
             luma_url = candidate if isinstance(candidate, str) else None
         if not isinstance(luma_url, str) or not luma_url.startswith("https://luma.com/"):
             luma_url = ""
 
-        event_orders = pretix_list_all(f"events/{slug}/orders")
-        active_orders = [order for order in event_orders if order.get("status") in {"p", "n"}]
+        active_orders = active_orders_by_event[slug]
+        checked_in_positions = pretix_list_all(f"events/{slug}/orderpositions/?has_checkin=true&ignore_status=true")
+        checked_in_position_count, checked_in_forum_accounts, unlinked_checked_in_positions = (
+            _summarize_checked_in_positions(
+                slug,
+                checked_in_positions,
+                forum_id_by_order_code_by_event.get(slug, {}),
+            )
+        )
         event_url = f"{PRETIX_URL.rstrip('/')}/{ORGANIZER_SLUG}/{quote(slug, safe='')}/"
-        event_name = event.get("name")
-        event_name = event_name if isinstance(event_name, str) else slug
+        pretix_event_name = event.get("name")
+        pretix_event_name = pretix_event_name if isinstance(pretix_event_name, str) else slug
+        event_name = topic_title.strip() if isinstance(topic_title, str) and topic_title.strip() else pretix_event_name
         date_from = event.get("date_from")
         event_timezone = event.get("timezone")
         event_start = parse_utc_timestamp(date_from)
@@ -809,23 +907,17 @@ def pretix_event_report_data(
             else "Unknown"
         )
         visibility = "Public" if category_id in event_category_ids else "Private"
-        summary_rows.append(
-            {
-                "Event name": event_name,
-                "Event Date": event_date,
-                "Forum post (sub)category": ReportLink(category_name, topic_url),
-                "Luma": ReportLink(visibility, luma_url) if luma_url else "Unavailable",
-                "RSVP count (from Pretix)": ReportLink(str(len(active_orders)), event_url),
-            }
-        )
-
         attendee_ids: set[int] = set()
+        linked_rsvp_orders = 0
         for order in active_orders:
             customer_id = order.get("customer")
             forum_id = forum_id_by_customer.get(customer_id) if isinstance(customer_id, str) else None
             if forum_id is not None:
+                linked_rsvp_orders += 1
                 attendee_ids.add(forum_id)
+
         attendee_rows: list[ReportRow] = []
+        member_rsvp_counts = {"new": 0, "existing": 0, "unknown": 0}
         for user_id in sorted(
             attendee_ids,
             key=lambda item: str(user_audit_by_id.get(item, {}).get("username", "")).casefold(),
@@ -840,6 +932,13 @@ def pretix_event_report_data(
             last_seen_at = profile.get("last_seen_at")
             created_at = parse_utc_timestamp(created_at) if isinstance(created_at, str) else created_at
             last_seen_at = parse_utc_timestamp(last_seen_at) if isinstance(last_seen_at, str) else last_seen_at
+            first_rsvp_at = first_rsvp_at_by_user_id.get(user_id)
+            cohort, _reason = (
+                classify_account_date(first_rsvp_at, created_at)
+                if first_rsvp_at is not None
+                else ("unknown", "no valid Pretix order timestamp")
+            )
+            member_rsvp_counts[cohort] += 1
             profile_groups = profile.get("groups")
             live_group_names = (
                 {
@@ -854,7 +953,7 @@ def pretix_event_report_data(
             )
             attendee_rows.append(
                 {
-                    "Forum user name (Discourse SSO)": str(username) if username else f"Forum user {user_id}",
+                    "Username": str(username) if username else f"Forum user {user_id}",
                     "Date joined Forum": (
                         created_at.strftime("%Y-%m-%d") if isinstance(created_at, dt.datetime) else "Unknown"
                     ),
@@ -864,13 +963,40 @@ def pretix_event_report_data(
                     "Meetup groups": sorted(meetup_groups_by_user.get(user_id, live_group_names), key=str.casefold),
                 }
             )
+        summary_rows.append(
+            {
+                "Event name": event_name,
+                "Event Date": event_date,
+                "Forum post (sub)category": ReportLink(category_name, topic_url),
+                "Luma": ReportLink(visibility, luma_url) if luma_url else "Unavailable",
+                "RSVP count (from Pretix)": ReportLink(str(len(active_orders)), event_url),
+                "Checked-in positions": str(checked_in_position_count),
+                "Linked Forum accounts checked in (unique)": str(checked_in_forum_accounts),
+                "Unlinked checked-in positions": str(unlinked_checked_in_positions),
+                "Linked RSVP orders": str(linked_rsvp_orders),
+                "Unlinked RSVP orders": str(len(active_orders) - linked_rsvp_orders),
+                "Linked Forum accounts (unique)": str(len(attendee_ids)),
+                "New Forum member RSVPs (linked accounts)": str(member_rsvp_counts["new"]),
+                "Existing Forum member RSVPs (linked accounts)": str(member_rsvp_counts["existing"]),
+                "Forum member RSVP status unknown (linked accounts)": str(member_rsvp_counts["unknown"]),
+            }
+        )
         sections.append(
             ReportSection(
                 event_name,
                 f"pretix-event-{quote(slug, safe='-')}",
                 PRETIX_ATTENDEE_FIELDNAMES,
                 attendee_rows,
-                description=f"{len(attendee_rows)} linked accounts",
+                description=(
+                    f"{len(attendee_rows)} unique linked Forum accounts. Forum member cohorts use "
+                    "each account's first valid active RSVP timestamp across linked Pretix events; an account "
+                    "created within 24 hours before or after that RSVP is New, an account "
+                    "created more than 24 hours earlier is Existing, and missing or later account dates are Unknown. "
+                    "Forum last-seen "
+                    "dates are current profile snapshots, not event activity or attendance. Checked-in position "
+                    "counts come from Pretix order positions, count a position once even if it has multiple "
+                    "check-in records, and do not establish an RSVP-to-attendance rate."
+                ),
             )
         )
     summary_rows.sort(key=lambda row: (str(row["Event Date"]), str(row["Event name"]).casefold()))
@@ -1001,7 +1127,18 @@ def generate_all_reports(output_path: Path | None = None) -> Path:
     )
     sections[0:0] = [
         migrated_section,
-        ReportSection("Pretix events", "pretix-events", PRETIX_EVENT_FIELDNAMES, pretix_event_rows),
+        ReportSection(
+            "Event Summary",
+            "event-summary",
+            PRETIX_EVENT_FIELDNAMES,
+            pretix_event_rows,
+            description=(
+                "RSVP count is active Pretix orders. Linked and unlinked counts are orders; linked Forum accounts "
+                "are unique users. New, Existing, and Unknown account cohorts partition unique linked Forum accounts, "
+                "not orders. Checked-in positions are separate from RSVP orders; linked checked-in accounts are "
+                "deduplicated by Forum user ID, and unlinked checked-in positions are counted separately."
+            ),
+        ),
         *pretix_event_sections,
     ]
     content = render_html_report(
@@ -1013,6 +1150,24 @@ def generate_all_reports(output_path: Path | None = None) -> Path:
         reading_notes=[
             "Group member counts show the current Forum roster. Invite counts show successful redemptions, "
             "not link clicks.",
+            (
+                "In Event Summary, RSVP count is active order count. Linked RSVP orders are those whose Pretix "
+                "customer maps to a Forum user ID; unlinked orders do not have that mapping. Linked Forum accounts "
+                "are deduplicated by user ID, so an account may have more than one order. New / Existing / Unknown "
+                "cohorts partition unique linked accounts, not orders. New means the Forum account was created "
+                "within 24 hours before or after the account's first active RSVP across linked Pretix events; "
+                "Existing means it was created more than "
+                "24 hours earlier; "
+                "Unknown means a date or reliable link is missing. These are not first-time Meetup attendee or "
+                "attendance counts. Check-in counts are checked-in Pretix order positions, not RSVP orders; linked "
+                "Forum accounts are deduplicated and unlinked positions are separate. No show rate is calculated."
+            ),
+            (
+                "The per-event attendee table's Date most recent/active value is the current Forum profile "
+                "last-seen snapshot, not activity tied to that event. A Sandbox category is outside the public "
+                "Events tree and may indicate a draft or test event; the report does not independently "
+                "prove public reach."
+            ),
             "Meetup Pro and World Map counts are source-specific and can include the same person; do not add "
             "them to calculate unique members.",
             "In the daily chart, the left stacked bar is Meetup Pro and the right stacked bar is World Map. "
